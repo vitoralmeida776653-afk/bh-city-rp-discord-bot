@@ -13,7 +13,7 @@ const { getDb } = require('../database/db');
 const { CORPORATIONS } = require('../data/hierarchies');
 const { baseEmbed, successEmbed, errorEmbed, infoEmbed, generateProtocol } = require('../utils/embeds');
 const { isGlobalAdmin, isCorregedoria, canManageCorporationMember, logEvent } = require('../utils/auth');
-const { runFullSetup } = require('../services/setupService');
+const { runFullSetup, grantRegisteredMemberAccess } = require('../services/setupService');
 
 function resolveCorporationRank(corporation, rankText) {
   const normalized = String(rankText || '').trim().normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase('pt-BR');
@@ -549,8 +549,11 @@ async function handleModal(interaction) {
     const citizenRole = guild.roles.cache.find(r => r.name === '👤 Cidadão');
     const unverifiedRole = guild.roles.cache.find(r => r.name === '🔒 Não Verificado');
     try {
-      if (!citizenRole) throw new Error('Cargo de cidadão não encontrado.');
-      await member.roles.add(citizenRole, 'Cadastro concluído');
+      if (citizenRole) {
+        await member.roles.add(citizenRole, 'Cadastro concluído');
+      } else {
+        await grantRegisteredMemberAccess(guild, member);
+      }
       if (unverifiedRole && member.roles.cache.has(unverifiedRole.id)) {
         await member.roles.remove(unverifiedRole, 'Cadastro concluído');
       }
@@ -579,7 +582,9 @@ async function handleModal(interaction) {
     user.send({ embeds: [successEmbed('Cadastro Concluído — BH CITY RP', `Bem-vindo, **${charName}**! Seu acesso aos canais da comunidade foi liberado.`)] }).catch(() => {});
 
     return interaction.editReply({
-      embeds: [successEmbed('Cadastro concluído!', `Seus dados foram salvos e o cargo **👤 Cidadão** foi liberado automaticamente.`)]
+      embeds: [successEmbed('Cadastro concluído!', citizenRole
+        ? 'Seus dados foram salvos e seu cargo foi liberado automaticamente.'
+        : 'Seus dados foram salvos e o acesso aos canais disponíveis para membros cadastrados foi liberado.')]
     });
   }
 

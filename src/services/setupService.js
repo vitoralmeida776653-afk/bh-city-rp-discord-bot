@@ -20,7 +20,7 @@ async function ensureRole(guild, roleDef) {
   if (!role) {
     role = await guild.roles.create({
       name: roleDef.name,
-      colors: { primaryColor: roleDef.color || config.colors.darkBlue },
+      color: roleDef.color || config.colors.darkBlue,
       permissions: roleDef.permissions || [],
       hoist: Boolean(roleDef.hoist),
       reason: 'Configuração automática BH CITY RP'
@@ -108,31 +108,46 @@ async function ensureCategory(guild, name, permissionOverwrites = []) {
   return cat;
 }
 
-async function ensureTextChannel(guild, name, parentId, permissionOverwrites = null) {
+async function ensureTextChannel(guild, name, parentId, permissionOverwrites = null, syncPermissions = false) {
   let ch = guild.channels.cache.find(c => c.type === ChannelType.GuildText && c.name === name);
   if (!ch) {
-    const options = {
-      name,
-      type: ChannelType.GuildText,
-      parent: parentId
-    };
-    if (permissionOverwrites) options.permissionOverwrites = permissionOverwrites;
+    const options = { name, type: ChannelType.GuildText, parent: parentId };
+    if (permissionOverwrites && !syncPermissions) options.permissionOverwrites = permissionOverwrites;
     ch = await guild.channels.create(options);
+  } else if (syncPermissions) {
+    await ch.setParent(parentId, { lockPermissions: true, reason: 'Sync registered access with category' });
   } else {
-    const options = { parent: parentId, reason: 'Reconciliar permissões da estrutura BH CITY RP' };
+    const options = { parent: parentId, reason: 'Reconcile BH CITY RP permissions' };
     if (permissionOverwrites) options.permissionOverwrites = permissionOverwrites;
     await ch.edit(options);
   }
   return ch;
 }
 
+function isRegisteredAccessCategory(category) {
+  const normalized = category.name.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  return ['central de informacoes', 'comunidade', 'atendimento', 'central da corregedoria', 'central de corporacoes', 'central de influenciadores']
+    .some(fragment => normalized.includes(fragment));
+}
+
+async function grantRegisteredMemberAccess(guild, member) {
+  const categories = guild.channels.cache.filter(channel =>
+    channel.type === ChannelType.GuildCategory && isRegisteredAccessCategory(channel)
+  );
+  for (const category of categories.values()) {
+    await category.permissionOverwrites.edit(member.id, {
+      ViewChannel: true,
+      ReadMessageHistory: true,
+      SendMessages: true
+    }, { reason: 'Grant channel access to registered member' });
+  }
+  if (categories.size === 0) throw new Error('Registered access categories not found.');
+}
+
 async function restoreRegisteredMemberAccess(guild, citizenRole, unverifiedRole) {
   const db = await getDb();
   const registrations = await db.all('SELECT user_id FROM registrations');
-  if (!citizenRole) {
-    console.error('[AcessoCadastro] Cargo de cidadao indisponivel; acessos nao puderam ser restaurados.');
-    return { restored: 0, failed: registrations.length };
-  }
+  if (!citizenRole) console.warn('[AcessoCadastro] Cargo de cidadao indisponivel; aplicando acesso individual aos cadastrados.');
   let restored = 0;
   let failed = 0;
 
@@ -141,12 +156,13 @@ async function restoreRegisteredMemberAccess(guild, citizenRole, unverifiedRole)
     const results = await Promise.all(batch.map(async ({ user_id: userId }) => {
       try {
         const member = await guild.members.fetch(userId);
-        if (!member.roles.cache.has(citizenRole.id)) {
+        if (citizenRole && !member.roles.cache.has(citizenRole.id)) {
           await member.roles.add(citizenRole, 'Restaurar acesso de membro cadastrado');
         }
         if (unverifiedRole && member.roles.cache.has(unverifiedRole.id)) {
           await member.roles.remove(unverifiedRole, 'Cadastro concluído');
         }
+        if (!citizenRole) await grantRegisteredMemberAccess(guild, member);
         return true;
       } catch (error) {
         console.error(`[AcessoCadastro] Falha ao restaurar um cadastro: ${error.message}`);
@@ -232,7 +248,7 @@ async function performFullSetup(guild, onProgress = () => {}) {
       id: everyoneId,
       ...(citizenRole
         ? { deny: [PermissionFlagsBits.ViewChannel] }
-        : { allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.SendMessages] })
+      : { deny: [PermissionFlagsBits.ViewChannel] })
     },
     ...(citizenRole && unverifiedRole ? [{ id: unverifiedRole.id, deny: [PermissionFlagsBits.ViewChannel] }] : []),
     ...(citizenRole ? [{ id: citizenRole.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory] }] : []),
@@ -356,10 +372,11 @@ async function performFullSetup(guild, onProgress = () => {}) {
         const corporation = Object.values(CORPORATIONS).find(corp =>
           normalizedName.endsWith(corp.id.toLowerCase()) || (corp.id === 'EB' && normalizedName.includes('brasileiro'))
         );
-        const overwrites = corporation ? corporationOnlyOverwrites(corporation) : group.overwrites;
-        channelsMap[chDef] = await ensureTextChannel(guild, chDef, cat.id, overwrites);
+        const restrictedCorporationChannel = corporation && !normalizedName.includes('ingresso-');
+        const overwrites = restrictedCorporationChannel ? corporationOnlyOverwrites(corporation) : group.overwrites;
+        channelsMap[chDef] = await ensureTextChannel(guild, chDef, cat.id, overwrites, !citizenRole && !restrictedCorporationChannel);
       } else {
-        channelsMap[chDef.name] = await ensureTextChannel(guild, chDef.name, cat.id, chDef.ow);
+        channelsMap[chDef.name] = await ensureTextChannel(guild, chDef.name, cat.id, chDef.ow, !citizenRole && chDef.ow === citizenOnlyOverwrites);
       }
     }
     groupsProcessed += 1;
@@ -478,4 +495,4 @@ async function runFullSetup(guild, onProgress = () => {}) {
   }
 }
 
-module.exports = { runFullSetup, upsertPanel };
+module.exports = { runFullSetup, upsertPanel, grantRegisteredMemberAccess };

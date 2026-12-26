@@ -20,7 +20,7 @@ async function ensureRole(guild, roleDef) {
   if (!role) {
     role = await guild.roles.create({
       name: roleDef.name,
-      color: roleDef.color || config.colors.darkBlue,
+      colors: { primaryColor: roleDef.color || config.colors.darkBlue },
       hoist: Boolean(roleDef.hoist),
       reason: 'Configuração automática BH CITY RP'
     });
@@ -28,32 +28,38 @@ async function ensureRole(guild, roleDef) {
   return role;
 }
 
-async function ensureAllRoles(guild) {
+async function ensureAllRoles(guild, onProgress = () => {}) {
   const created = {};
+  let processed = 0;
+  const ensureAndReport = async (roleDef) => {
+    created[roleDef.name] = await ensureRole(guild, roleDef);
+    processed += 1;
+    if (processed % 20 === 0) await onProgress(`Cargos verificados: ${processed}.`);
+  };
   for (const r of GLOBAL_ADMIN_ROLES) {
-    created[r.name] = await ensureRole(guild, r);
+    await ensureAndReport(r);
   }
   for (const r of CORREGEDORIA_ROLES) {
-    created[r.name] = await ensureRole(guild, r);
+    await ensureAndReport(r);
   }
   for (const r of INFLUENCER_ROLES) {
-    created[r.name] = await ensureRole(guild, r);
+    await ensureAndReport(r);
   }
   for (const corp of Object.values(CORPORATIONS)) {
-    created[corp.mainRole] = await ensureRole(guild, {
+    await ensureAndReport({
       name: corp.mainRole,
       color: corp.color,
       hoist: true
     });
     for (const rank of corp.ranks) {
-      created[rank.name] = await ensureRole(guild, {
+      await ensureAndReport({
         name: rank.name,
         color: corp.color,
         hoist: false
       });
     }
     for (const unit of corp.units) {
-      created[unit] = await ensureRole(guild, {
+      await ensureAndReport({
         name: unit,
         color: corp.color,
         hoist: false
@@ -157,11 +163,13 @@ async function upsertPanel(channel, panelKey, embed, components) {
   return sent;
 }
 
-async function runFullSetup(guild) {
+async function performFullSetup(guild, onProgress = () => {}) {
+  await onProgress('Lendo os cargos e canais existentes...');
   await guild.roles.fetch();
   await guild.channels.fetch();
 
-  const roles = await ensureAllRoles(guild);
+  await onProgress('Verificando e criando cargos...');
+  const roles = await ensureAllRoles(guild, onProgress);
   const everyoneId = guild.roles.everyone.id;
   const unverifiedRole = roles['🔒 Não Verificado'];
   const citizenRole = roles['👤 Cidadão'];
@@ -297,6 +305,8 @@ async function runFullSetup(guild) {
   ];
 
   const channelsMap = {};
+  let groupsProcessed = 0;
+  await onProgress('Criando categorias, canais e permissões...');
   for (const group of structure) {
     const cat = await ensureCategory(guild, group.cat, group.overwrites);
     for (const chDef of group.channels) {
@@ -311,6 +321,8 @@ async function runFullSetup(guild) {
         channelsMap[chDef.name] = await ensureTextChannel(guild, chDef.name, cat.id, chDef.ow);
       }
     }
+    groupsProcessed += 1;
+    await onProgress('Categories and channels processed: ' + groupsProcessed + '/' + structure.length + '.');
   }
 
   // Publicar painéis
@@ -403,8 +415,24 @@ Clique no botão abaixo para preencher seus dados de personagem.`
     await upsertPanel(channelsMap['📊・painel-influencer'], 'panel_influencer_dashboard', embed, [row1, row2]);
   }
 
+  await onProgress('Restaurando acesso dos membros cadastrados...');
   const accessRepair = await restoreRegisteredMemberAccess(guild, citizenRole, unverifiedRole);
   return { rolesCount: Object.keys(roles).length, channelsCount: Object.keys(channelsMap).length, ...accessRepair };
+}
+
+let setupQueue = Promise.resolve();
+
+async function runFullSetup(guild, onProgress = () => {}) {
+  let release;
+  const currentTurn = new Promise(resolve => { release = resolve; });
+  const previousTurn = setupQueue;
+  setupQueue = previousTurn.then(() => currentTurn);
+  await previousTurn;
+  try {
+    return await performFullSetup(guild, onProgress);
+  } finally {
+    release();
+  }
 }
 
 module.exports = { runFullSetup, upsertPanel };

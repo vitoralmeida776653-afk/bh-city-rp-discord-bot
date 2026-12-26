@@ -6,13 +6,39 @@ const {
   ButtonBuilder,
   ButtonStyle,
   ChannelType,
-  PermissionFlagsBits
+  PermissionFlagsBits,
+  MessageFlags
 } = require('discord.js');
 const { getDb } = require('../database/db');
 const { CORPORATIONS } = require('../data/hierarchies');
 const { baseEmbed, successEmbed, errorEmbed, infoEmbed, generateProtocol } = require('../utils/embeds');
 const { isGlobalAdmin, isCorregedoria, canManageCorporationMember, logEvent } = require('../utils/auth');
 const { runFullSetup } = require('../services/setupService');
+
+function resolveCorporationRank(corporation, rankText) {
+  const normalized = String(rankText || '').trim().normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase('pt-BR');
+  return corporation.ranks.find(rank =>
+    rank.name.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase('pt-BR') === normalized
+  ) || null;
+}
+
+async function syncCorporationRoles(guild, targetMember, corpId, rank = null) {
+  const corporation = CORPORATIONS[corpId];
+  if (!corporation) throw new Error('Corporacao invalida.');
+  const managedNames = [corporation.mainRole, ...corporation.ranks.map(item => item.name), ...corporation.units];
+  const managedRoles = guild.roles.cache.filter(role => managedNames.includes(role.name));
+  const preservedRoleIds = targetMember.roles.cache
+    .filter(role => role.id !== guild.id && !managedRoles.has(role.id))
+    .map(role => role.id);
+  const assignedRoleIds = [];
+  if (rank) {
+    const mainRole = managedRoles.find(role => role.name === corporation.mainRole);
+    const rankRole = managedRoles.find(role => role.name === rank.name);
+    if (!mainRole || !rankRole) throw new Error('Os cargos da corporacao nao estao configurados. Execute /configurar.');
+    assignedRoleIds.push(mainRole.id, rankRole.id);
+  }
+  await targetMember.roles.set([...new Set([...preservedRoleIds, ...assignedRoleIds])], 'Sincronizar vinculo e patente da corporacao');
+}
 
 async function handleButton(interaction) {
   const { customId, guild, user, member } = interaction;
@@ -21,12 +47,16 @@ async function handleButton(interaction) {
   // RESET TOTAL DO SERVIDOR (CONFIRMAÇÃO)
   if (customId === 'btn_reset_confirm_yes' || customId === 'btn_reset_confirm_rebuild') {
     if (interaction.user.id !== interaction.guild.ownerId) {
-      return interaction.reply({ content: '❌ Apenas o **Dono do Servidor** pode confirmar o reset total.', ephemeral: true });
+      return interaction.reply({ content: '❌ Apenas o **Dono do Servidor** pode confirmar o reset total.', flags: MessageFlags.Ephemeral });
     }
-    const rebuild = customId === 'btn_reset_confirm_rebuild';
-    await interaction.reply({ content: '⏳ Iniciando exclusão total de canais, categorias e cargos... Aguarde.', ephemeral: true });
+    const rebuild = true;
+    await interaction.reply({ content: 'Reset completo iniciado. O bot vai excluir e reconstruir a estrutura; acompanhe o progresso aqui.', flags: MessageFlags.Ephemeral });
 
     const g = interaction.guild;
+    let channelsDeleted = 0;
+    let channelFailures = 0;
+    let rolesDeleted = 0;
+    let roleFailures = 0;
     await g.channels.fetch();
     await g.roles.fetch();
 
@@ -39,33 +69,83 @@ async function handleButton(interaction) {
     if (tempChannel) {
       await tempChannel.send('🧹 **Excluindo todos os canais e categorias...**').catch(() => {});
     }
+    const reportResetProgress = async (message) => {
+      await interaction.editReply({ content: message }).catch(error => {
+        console.error('[Reset] Falha ao atualizar progresso:', error.message);
+      });
+      if (tempChannel) {
+        await tempChannel.send(message).catch(error => {
+          console.error('[Reset] Falha ao publicar progresso:', error.message);
+        });
+      }
+    };
 
     // 1. Excluir todos os canais e categorias (exceto o temporário)
-    for (const [, ch] of g.channels.cache) {
-      if (tempChannel && ch.id === tempChannel.id) continue;
-      await ch.delete('Reset total solicitado pelo Dono').catch(() => {});
+    const channelsToDelete = [...g.channels.cache.values()].filter(ch => !tempChannel || ch.id !== tempChannel.id);
+    for (const [index, ch] of channelsToDelete.entries()) {
+      await ch.delete('Reset total solicitado pelo dono').catch(error => {
+        channelFailures += 1;
+        console.error(`[Reset] Falha ao excluir canal ${ch.id} (${ch.name}):`, error.message);
+      });
+      if (!g.channels.cache.has(ch.id)) channelsDeleted += 1;
+      if ((index + 1) % 10 === 0 || index === channelsToDelete.length - 1) {
+        await reportResetProgress(`Canais removidos: ${channelsDeleted}/${channelsToDelete.length}; falhas: ${channelFailures}.`);
+      }
     }
 
     // 2. Excluir todos os cargos deletáveis (exceto @everyone, gerenciados/bots e acima do bot)
+    await reportResetProgress('Excluindo cargos removiveis...');
     const botHighestPos = g.members.me?.roles.highest.position ?? 0;
-    for (const [, role] of g.roles.cache) {
-      if (role.id === g.id) continue; // @everyone
-      if (role.managed) continue; // bots / boosts / integrações
-      if (role.position >= botHighestPos) continue; // acima do bot
-      await role.delete('Reset total solicitado pelo Dono').catch(() => {});
+    const rolesToDelete = [...g.roles.cache.values()];
+    for (const [index, role] of rolesToDelete.entries()) {
+      if (role.id === g.id || role.managed || role.position >= botHighestPos) {
+        if ((index + 1) % 20 === 0 || index === rolesToDelete.length - 1) {
+          await reportResetProgress(`Cargos removidos: ${rolesDeleted}; falhas: ${roleFailures}.`);
+        }
+        continue;
+      }
+      await role.delete('Reset total solicitado pelo dono').catch(error => {
+        roleFailures += 1;
+        console.error(`[Reset] Falha ao excluir cargo ${role.id} (${role.name}):`, error.message);
+      });
+      if (!g.roles.cache.has(role.id)) rolesDeleted += 1;
+      if ((index + 1) % 20 === 0 || index === rolesToDelete.length - 1) {
+        await reportResetProgress(`Cargos removidos: ${rolesDeleted}; falhas: ${roleFailures}.`);
+      }
     }
 
     // 3. Limpar registros de painéis do banco de dados
-    await db.run(`DELETE FROM panels`).catch(() => {});
+    await db.run(`DELETE FROM panels`);
 
     if (rebuild) {
       if (tempChannel) {
         await tempChannel.send('🏗️ **Reconstruindo a estrutura completa do BH CITY RP...**').catch(() => {});
       }
-      await runFullSetup(g);
+      try {
+        const result = await runFullSetup(g, async (progress) => {
+          await interaction.editReply({ content: progress }).catch(error => {
+            console.error('[Reset] Falha ao atualizar progresso:', error.message);
+          });
+          if (tempChannel) {
+            await tempChannel.send(progress).catch(error => {
+              console.error('[Reset] Falha ao publicar progresso:', error.message);
+            });
+          }
+        });
+        const summary = `Reset concluído: ${channelsDeleted} canais e ${rolesDeleted} cargos removidos; ${result.rolesCount} cargos gerenciados e ${result.channelsCount} canais recriados; ${result.restored} acessos restaurados, ${result.failed} falhas de acesso e ${channelFailures + roleFailures} falhas de exclusão.`;
+        await interaction.editReply({ content: `✅ ${summary}` });
+        if (tempChannel) await tempChannel.send(`✅ ${summary}`);
+      } catch (error) {
+        console.error('[Reset] Falha durante a reconstrução:', error);
+        const message = `❌ A reconstrução falhou: ${error.message}. O canal temporário foi mantido para diagnóstico.`;
+        await interaction.editReply({ content: message }).catch(() => {});
+        if (tempChannel) await tempChannel.send(message).catch(() => {});
+        return;
+      }
       if (tempChannel) {
-        await tempChannel.send('✅ **Reset e reconstrução concluídos com sucesso!** Este canal será removido em 10 segundos.').catch(() => {});
-        setTimeout(() => tempChannel.delete().catch(() => {}), 10000);
+        setTimeout(() => tempChannel.delete().catch(error => {
+          console.error('[Reset] Falha ao remover canal temporário:', error.message);
+        }), 60000);
       }
     } else if (tempChannel) {
       await tempChannel.send('✅ **Servidor completamente limpo!** Todos os canais, categorias e cargos removíveis foram excluídos. Use `/configurar` quando quiser recriar a estrutura.').catch(() => {});
@@ -106,7 +186,7 @@ async function handleButton(interaction) {
 
   // 2. TICKETS
   if (['btn_ticket_suporte', 'btn_ticket_duvidas', 'btn_ticket_denuncia'].includes(customId)) {
-    await interaction.deferReply({ ephemeral: true });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const typeMap = {
       btn_ticket_suporte: 'SUPORTE',
       btn_ticket_duvidas: 'DUVIDAS',
@@ -166,7 +246,7 @@ Descreva detalhadamente sua solicitação. Nossa equipe responderá em breve.`
   }
 
   if (customId === 'btn_ticket_close') {
-    await interaction.deferReply({ ephemeral: true });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const row = new ActionRowBuilder().addComponents(
       new ButtonBuilder().setCustomId('btn_ticket_close_confirm').setLabel('CONFIRMAR FECHAMENTO').setEmoji('✅').setStyle(ButtonStyle.Danger)
     );
@@ -177,7 +257,7 @@ Descreva detalhadamente sua solicitação. Nossa equipe responderá em breve.`
   }
 
   if (customId === 'btn_ticket_close_confirm') {
-    await interaction.deferReply({ ephemeral: true });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const ticket = await db.get(`SELECT * FROM tickets WHERE channel_id = ? AND status = 'OPEN'`, [interaction.channel.id]);
     if (!ticket) {
       return interaction.editReply({ embeds: [errorEmbed('Erro', 'Este canal não é um ticket aberto.')] });
@@ -207,16 +287,23 @@ ${transcript.slice(0, 1200)}
 \`\`\``
     );
 
-    await interaction.editReply({ embeds: [successEmbed('Ticket encerrado', 'Transcript salvo nos logs. Este canal será excluído em 5 segundos.')] });
-    setTimeout(() => interaction.channel.delete().catch(() => {}), 5000);
-    return;
+    await interaction.editReply({ embeds: [infoEmbed('Encerrando ticket', 'Transcript salvo. O canal sera removido em 5 segundos.')] });
+    await new Promise(resolve => setTimeout(resolve, 5000));
+    try {
+      await interaction.channel.delete('Ticket encerrado e transcript salvo');
+      return interaction.editReply({ embeds: [successEmbed('Ticket encerrado', 'Transcript salvo e canal removido.')] });
+    } catch (error) {
+      console.error('[Ticket] Falha ao remover canal:', error);
+      await db.run("UPDATE tickets SET status = 'OPEN', closed_by = NULL, closed_at = NULL WHERE channel_id = ?", [interaction.channel.id]);
+      return interaction.editReply({ content: 'O transcript foi salvo, mas o Discord nao permitiu remover o canal. O ticket voltou a ficar aberto.' });
+    }
   }
 
   // 3. CORPORAÇÕES - SOLICITAR INGRESSO
   if (customId.startsWith('btn_corp_')) {
     const corpId = customId.replace('btn_corp_', '');
     const corp = CORPORATIONS[corpId];
-    if (!corp) return interaction.reply({ content: 'Corporação inválida.', ephemeral: true });
+    if (!corp) return interaction.reply({ content: 'Corporação inválida.', flags: MessageFlags.Ephemeral });
 
     const modal = new ModalBuilder()
       .setCustomId(`modal_corp_${corpId}`)
@@ -243,63 +330,49 @@ ${transcript.slice(0, 1200)}
   if (customId.startsWith('btn_req_approve_') || customId.startsWith('btn_req_reject_')) {
     const isApprove = customId.startsWith('btn_req_approve_');
     const protocol = customId.replace(isApprove ? 'btn_req_approve_' : 'btn_req_reject_', '');
-
-    const req = await db.get(`SELECT * FROM corp_requests WHERE protocol = ?`, [protocol]);
-    if (!req) return interaction.reply({ content: 'Solicitação não encontrada.', ephemeral: true });
-    if (req.status !== 'PENDING') return interaction.reply({ content: `Esta solicitação já está **${req.status}**.`, ephemeral: true });
-
+    const req = await db.get('SELECT * FROM corp_requests WHERE protocol = ?', [protocol]);
+    if (!req) return interaction.reply({ content: 'Solicitacao nao encontrada.', flags: MessageFlags.Ephemeral });
+    if (req.status !== 'PENDING') return interaction.reply({ content: 'Esta solicitacao ja foi processada: ' + req.status + '.', flags: MessageFlags.Ephemeral });
     const auth = await canManageCorporationMember(member, req.corporation);
-    if (!auth.allowed) {
-      return interaction.reply({ content: `❌ ${auth.reason}`, ephemeral: true });
-    }
+    if (!auth.allowed) return interaction.reply({ content: auth.reason, flags: MessageFlags.Ephemeral });
 
     if (!isApprove) {
-      const modal = new ModalBuilder()
-        .setCustomId(`modal_req_reject_${protocol}`)
-        .setTitle(`Recusar ${protocol}`);
-      modal.addComponents(
-        new ActionRowBuilder().addComponents(
-          new TextInputBuilder().setCustomId('reject_reason').setLabel('Justificativa da recusa').setStyle(TextInputStyle.Paragraph).setRequired(true)
-        )
-      );
+      const modal = new ModalBuilder().setCustomId('modal_req_reject_' + protocol).setTitle('Recusar ' + protocol);
+      modal.addComponents(new ActionRowBuilder().addComponents(
+        new TextInputBuilder().setCustomId('reject_reason').setLabel('Justificativa da recusa').setStyle(TextInputStyle.Paragraph).setRequired(true)
+      ));
       return interaction.showModal(modal);
     }
 
-    await interaction.deferReply({ ephemeral: true });
     const corp = CORPORATIONS[req.corporation];
+    const rank = resolveCorporationRank(corp, req.desired_rank);
+    if (!rank) return interaction.reply({ content: 'A patente solicitada nao existe. Corrija o pedido antes de aprovar.', flags: MessageFlags.Ephemeral });
     const targetMember = await guild.members.fetch(req.user_id).catch(() => null);
-    const defaultRank = corp.ranks[corp.ranks.length - 1];
-
-    if (targetMember) {
-      const mainRole = guild.roles.cache.find(r => r.name === corp.mainRole);
-      const rankRole = guild.roles.cache.find(r => r.name === defaultRank.name);
-      if (mainRole) await targetMember.roles.add(mainRole).catch(() => {});
-      if (rankRole) await targetMember.roles.add(rankRole).catch(() => {});
-      targetMember.send({
-        embeds: [successEmbed('Solicitação Aprovada!', `Sua solicitação (${protocol}) para ingressar na **${corp.name}** foi **aprovada**!
-Patente inicial: **${defaultRank.name}**`)]
-      }).catch(() => {});
+    if (!targetMember) return interaction.reply({ content: 'O solicitante nao esta no servidor; a solicitacao continua pendente.', flags: MessageFlags.Ephemeral });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    try {
+      await syncCorporationRoles(guild, targetMember, req.corporation, rank);
+      await db.run("UPDATE corp_requests SET status = 'APPROVED', reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP WHERE protocol = ? AND status = 'PENDING'", [user.id, protocol]);
+      await db.run(
+        'INSERT INTO corp_members (user_id, corporation, rank_name, rank_level) VALUES (?, ?, ?, ?) ON CONFLICT(user_id, corporation) DO UPDATE SET rank_name = excluded.rank_name, rank_level = excluded.rank_level, updated_at = CURRENT_TIMESTAMP',
+        [req.user_id, req.corporation, rank.name, rank.level]
+      );
+      await db.run(
+        'INSERT INTO corp_history (user_id, corporation, action, previous_rank, new_rank, reason, executed_by) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        [req.user_id, req.corporation, 'INGRESSO_APROVADO', null, rank.name, 'Protocolo ' + protocol, user.id]
+      );
+      await logEvent(guild, 'SOLICITACAO_APROVADA', user.id, req.user_id, 'Protocolo ' + protocol + ' (' + req.corporation + ') aprovado.');
+      targetMember.send({ embeds: [successEmbed('Solicitacao aprovada', 'Voce foi aceito em ' + corp.name + ' como ' + rank.name + '.')] }).catch(error => {
+        console.error('[Solicitacao] Nao foi possivel enviar DM ao membro:', error.message);
+      });
+      await interaction.message.edit({ components: [] }).catch(error => {
+        console.error('[Solicitacao] Nao foi possivel remover os botoes da mensagem:', error.message);
+      });
+      return interaction.editReply({ embeds: [successEmbed('Aprovada', 'Solicitacao ' + protocol + ' aprovada; cargos e vinculo atualizados.')] });
+    } catch (error) {
+      console.error('[Solicitacao] Falha ao aprovar:', error);
+      return interaction.editReply({ content: 'A aprovacao falhou: ' + error.message + '. A solicitacao permanece pendente.' });
     }
-
-    await db.run(
-      `UPDATE corp_requests SET status = 'APPROVED', reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP WHERE protocol = ?`,
-      [user.id, protocol]
-    );
-    await db.run(
-      `INSERT INTO corp_members (user_id, corporation, rank_name, rank_level)
-       VALUES (?, ?, ?, ?)
-       ON CONFLICT(user_id, corporation) DO UPDATE SET rank_name = excluded.rank_name, rank_level = excluded.rank_level, updated_at = CURRENT_TIMESTAMP`,
-      [req.user_id, req.corporation, defaultRank.name, defaultRank.level]
-    );
-    await db.run(
-      `INSERT INTO corp_history (user_id, corporation, action, previous_rank, new_rank, reason, executed_by)
-       VALUES (?, ?, 'INGRESSO_APROVADO', NULL, ?, ?, ?)`,
-      [req.user_id, req.corporation, defaultRank.name, `Protocolo ${protocol}`, user.id]
-    );
-
-    await interaction.message.edit({ components: [] }).catch(() => {});
-    await logEvent(guild, 'SOLICITACAO_APROVADA', user.id, req.user_id, `Protocolo ${protocol} (${req.corporation}) aprovado.`);
-    return interaction.editReply({ embeds: [successEmbed('Aprovada', `Solicitação **${protocol}** aprovada com sucesso.`)] });
   }
 
   // 4. CORREGEDORIA
@@ -342,7 +415,7 @@ Patente inicial: **${defaultRank.name}**`)]
 
   if (customId.startsWith('btn_rep_analyze_') || customId.startsWith('btn_rep_close_')) {
     if (!isCorregedoria(member)) {
-      return interaction.reply({ content: '❌ Apenas a Corregedoria autorizada pode gerenciar denúncias.', ephemeral: true });
+      return interaction.reply({ content: '❌ Apenas a Corregedoria autorizada pode gerenciar denúncias.', flags: MessageFlags.Ephemeral });
     }
     const isAnalyze = customId.startsWith('btn_rep_analyze_');
     const protocol = customId.replace(isAnalyze ? 'btn_rep_analyze_' : 'btn_rep_close_', '');
@@ -353,14 +426,14 @@ Patente inicial: **${defaultRank.name}**`)]
       [newStatus, user.id, protocol]
     );
     await logEvent(guild, 'CORREGEDORIA_STATUS', user.id, null, `Protocolo ${protocol} marcado como **${newStatus}**.`);
-    return interaction.reply({ content: `✅ Denúncia **${protocol}** atualizada para **${newStatus}** por ${user}.`, ephemeral: true });
+    return interaction.reply({ content: `✅ Denúncia **${protocol}** atualizada para **${newStatus}** por ${user}.`, flags: MessageFlags.Ephemeral });
   }
 
   // 5. INFLUENCIADORES
   if (customId === 'btn_inf_req') {
     return interaction.reply({
       embeds: [infoEmbed('📋 Requisitos — Influenciador BH CITY', '• Produzir conteúdo relacionado a RP / Roblox / GTA.\n• Respeitar as regras da comunidade.\n• Preencher o formulário oficial com links verificáveis.\n• Não utilizar métodos falsos de indicação.')],
-      ephemeral: true
+      flags: MessageFlags.Ephemeral
     });
   }
 
@@ -390,34 +463,43 @@ Patente inicial: **${defaultRank.name}**`)]
   }
 
   if (customId.startsWith('btn_inf_approve_') || customId.startsWith('btn_inf_reject_')) {
-    if (!isGlobalAdmin(member)) {
-      return interaction.reply({ content: '❌ Apenas administradores podem decidir candidaturas de influenciadores.', ephemeral: true });
-    }
+    if (!isGlobalAdmin(member)) return interaction.reply({ content: 'Apenas administradores podem decidir candidaturas.', flags: MessageFlags.Ephemeral });
     const isApprove = customId.startsWith('btn_inf_approve_');
     const targetId = customId.replace(isApprove ? 'btn_inf_approve_' : 'btn_inf_reject_', '');
-    const inf = await db.get(`SELECT * FROM influencers WHERE user_id = ?`, [targetId]);
-    if (!inf) return interaction.reply({ content: 'Candidatura não encontrada.', ephemeral: true });
+    const inf = await db.get('SELECT * FROM influencers WHERE user_id = ?', [targetId]);
+    if (!inf) return interaction.reply({ content: 'Candidatura nao encontrada.', flags: MessageFlags.Ephemeral });
+    if (inf.status !== 'PENDING') return interaction.reply({ content: 'Esta candidatura ja foi processada: ' + inf.status + '.', flags: MessageFlags.Ephemeral });
 
     if (isApprove) {
-      const code = `BH-${inf.name.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 5)}${Math.floor(100 + Math.random() * 900)}`;
-      await db.run(
-        `UPDATE influencers SET status = 'APPROVED', ref_code = ?, joined_at = CURRENT_TIMESTAMP WHERE user_id = ?`,
-        [code, targetId]
-      );
       const targetMember = await guild.members.fetch(targetId).catch(() => null);
-      if (targetMember) {
-        const role = guild.roles.cache.find(r => r.name === '⭐ Influenciador Oficial') || guild.roles.cache.find(r => r.name === '⭐ Influenciador');
-        if (role) await targetMember.roles.add(role).catch(() => {});
-        targetMember.send({ embeds: [successEmbed('Candidatura Aprovada!', `Parabéns! Você agora é um **Influenciador Oficial BH CITY**.
-Seu código exclusivo: \`${code}\``)] }).catch(() => {});
+      if (!targetMember) return interaction.reply({ content: 'O candidato nao esta no servidor; a candidatura continua pendente.', flags: MessageFlags.Ephemeral });
+      const role = guild.roles.cache.find(r => r.name === '⭐ Influenciador Oficial') || guild.roles.cache.find(r => r.name === '⭐ Influenciador');
+      if (!role) return interaction.reply({ content: 'Cargo de influenciador nao configurado. Execute /configurar.', flags: MessageFlags.Ephemeral });
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      try {
+        await targetMember.roles.add(role, 'Candidatura de influenciador aprovada');
+        const code = 'BH-' + inf.name.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 5) + Math.floor(100 + Math.random() * 900);
+        await db.run("UPDATE influencers SET status = 'APPROVED', ref_code = ?, joined_at = CURRENT_TIMESTAMP WHERE user_id = ? AND status = 'PENDING'", [code, targetId]);
+        await logEvent(guild, 'INFLUENCIADOR_APROVADO', user.id, targetId, 'Codigo: ' + code);
+        targetMember.send({ embeds: [successEmbed('Candidatura aprovada', 'Voce foi aceito como Influenciador Oficial BH CITY. Codigo: ' + code)] }).catch(error => {
+          console.error('[Influenciador] Falha ao enviar DM:', error.message);
+        });
+        await interaction.message.edit({ components: [] }).catch(error => {
+          console.error('[Influenciador] Falha ao atualizar mensagem de candidatura:', error.message);
+        });
+        return interaction.editReply({ content: 'Candidatura aprovada; cargo e codigo aplicados: ' + code });
+      } catch (error) {
+        console.error('[Influenciador] Falha ao aprovar:', error);
+        return interaction.editReply({ content: 'A aprovacao falhou: ' + error.message + '. A candidatura permanece pendente.' });
       }
-      await interaction.message.edit({ components: [] }).catch(() => {});
-      return interaction.reply({ content: `✅ Influenciador aprovado! Código gerado: \`${code}\``, ephemeral: true });
-    } else {
-      await db.run(`UPDATE influencers SET status = 'REJECTED' WHERE user_id = ?`, [targetId]);
-      await interaction.message.edit({ components: [] }).catch(() => {});
-      return interaction.reply({ content: '❌ Candidatura recusada.', ephemeral: true });
     }
+
+    await db.run("UPDATE influencers SET status = 'REJECTED' WHERE user_id = ? AND status = 'PENDING'", [targetId]);
+    await logEvent(guild, 'INFLUENCIADOR_RECUSADO', user.id, targetId, 'Candidatura recusada.');
+    await interaction.message.edit({ components: [] }).catch(error => {
+      console.error('[Influenciador] Falha ao atualizar mensagem de candidatura:', error.message);
+    });
+    return interaction.reply({ content: 'Candidatura recusada.', flags: MessageFlags.Ephemeral });
   }
 
   if (['btn_inf_stats', 'btn_inf_code', 'btn_inf_refs', 'btn_inf_ranking'].includes(customId)) {
@@ -426,21 +508,21 @@ Seu código exclusivo: \`${code}\``)] }).catch(() => {});
       const desc = top.length
         ? top.map((r, i) => `**${i + 1}º** <@${r.user_id}> — \`${r.ref_code}\` (**${r.referrals_count}** indicações verificadas)`).join('\n')
         : 'Nenhum influenciador aprovado ainda.';
-      return interaction.reply({ embeds: [baseEmbed('🏆 Ranking de Influenciadores', desc)], ephemeral: true });
+      return interaction.reply({ embeds: [baseEmbed('🏆 Ranking de Influenciadores', desc)], flags: MessageFlags.Ephemeral });
     }
 
     const inf = await db.get(`SELECT * FROM influencers WHERE user_id = ?`, [user.id]);
     if (!inf || inf.status !== 'APPROVED') {
-      return interaction.reply({ content: '❌ Você não possui um cadastro ativo de influenciador aprovado.', ephemeral: true });
+      return interaction.reply({ content: '❌ Você não possui um cadastro ativo de influenciador aprovado.', flags: MessageFlags.Ephemeral });
     }
     if (customId === 'btn_inf_code') {
-      return interaction.reply({ embeds: [infoEmbed('🎟️ Seu Código de Divulgação', `Seu código individual é: \`${inf.ref_code}\``)], ephemeral: true });
+      return interaction.reply({ embeds: [infoEmbed('🎟️ Seu Código de Divulgação', `Seu código individual é: \`${inf.ref_code}\``)], flags: MessageFlags.Ephemeral });
     }
     return interaction.reply({
       embeds: [infoEmbed('📊 Seus Resultados', `Código: \`${inf.ref_code}\`
 Indicações verificadas: **${inf.referrals_count}**
 Status: **${inf.status}**`)],
-      ephemeral: true
+      flags: MessageFlags.Ephemeral
     });
   }
 }
@@ -451,7 +533,7 @@ async function handleModal(interaction) {
 
   // CADASTRO
   if (customId === 'modal_cadastro') {
-    await interaction.deferReply({ ephemeral: true });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const charName = interaction.fields.getTextInputValue('char_name').trim();
     const charAge = interaction.fields.getTextInputValue('char_age').trim();
     const robloxUser = interaction.fields.getTextInputValue('roblox_user').trim();
@@ -510,7 +592,7 @@ async function handleModal(interaction) {
 
   // CORPORAÇÃO - ENVIO
   if (customId.startsWith('modal_corp_')) {
-    await interaction.deferReply({ ephemeral: true });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const corpId = customId.replace('modal_corp_', '');
     const corp = CORPORATIONS[corpId];
     const charName = interaction.fields.getTextInputValue('char_name').trim();
@@ -554,11 +636,14 @@ Sua solicitação foi enviada para a administração da **${corp.id}**.`)]
 
   // RECUSA DE SOLICITAÇÃO
   if (customId.startsWith('modal_req_reject_')) {
-    await interaction.deferReply({ ephemeral: true });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const protocol = customId.replace('modal_req_reject_', '');
     const reason = interaction.fields.getTextInputValue('reject_reason').trim();
     const req = await db.get(`SELECT * FROM corp_requests WHERE protocol = ?`, [protocol]);
     if (!req) return interaction.editReply({ content: 'Solicitação não encontrada.' });
+    if (req.status !== 'PENDING') return interaction.editReply({ content: 'Esta solicitacao ja foi processada: ' + req.status + '.' });
+    const auth = await canManageCorporationMember(member, req.corporation);
+    if (!auth.allowed) return interaction.editReply({ content: auth.reason });
 
     await db.run(
       `UPDATE corp_requests SET status = 'REJECTED', reviewed_by = ?, review_note = ?, reviewed_at = CURRENT_TIMESTAMP WHERE protocol = ?`,
@@ -577,7 +662,7 @@ Sua solicitação foi enviada para a administração da **${corp.id}**.`)]
 
   // CORREGEDORIA - DENÚNCIA
   if (customId === 'modal_denuncia') {
-    await interaction.deferReply({ ephemeral: true });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const accusedName = interaction.fields.getTextInputValue('accused_name').trim();
     const accusedCorp = interaction.fields.getTextInputValue('accused_corp').trim();
     const occDate = interaction.fields.getTextInputValue('occurrence_date').trim();
@@ -620,21 +705,21 @@ Guarde este protocolo para acompanhamento.`)]
   if (customId === 'modal_corr_consultar') {
     const protocol = interaction.fields.getTextInputValue('protocol').trim().toUpperCase();
     const rep = await db.get(`SELECT * FROM reports WHERE protocol = ?`, [protocol]);
-    if (!rep) return interaction.reply({ content: '❌ Protocolo não encontrado.', ephemeral: true });
+    if (!rep) return interaction.reply({ content: '❌ Protocolo não encontrado.', flags: MessageFlags.Ephemeral });
     if (rep.reporter_id !== user.id && !isCorregedoria(member)) {
-      return interaction.reply({ content: '❌ Você não tem permissão para visualizar esta denúncia.', ephemeral: true });
+      return interaction.reply({ content: '❌ Você não tem permissão para visualizar esta denúncia.', flags: MessageFlags.Ephemeral });
     }
     return interaction.reply({
       embeds: [infoEmbed(`Protocolo ${rep.protocol}`, `**Status:** ${rep.status}
 **Denunciado:** ${rep.accused_name}
 **Registrado em:** ${rep.created_at}`)],
-      ephemeral: true
+      flags: MessageFlags.Ephemeral
     });
   }
 
   // INFLUENCIADOR - CANDIDATURA
   if (customId === 'modal_influencer') {
-    await interaction.deferReply({ ephemeral: true });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const name = interaction.fields.getTextInputValue('inf_name').trim();
     const roblox = interaction.fields.getTextInputValue('inf_roblox').trim();
     const platform = interaction.fields.getTextInputValue('inf_platform').trim();
@@ -684,7 +769,7 @@ async function handleSlashCommand(interaction) {
   if (commandName === 'ping') {
     return interaction.reply({
       embeds: [infoEmbed('Pong! 🏓', `Latência da API: **${interaction.client.ws.ping}ms**`)],
-      ephemeral: true
+      flags: MessageFlags.Ephemeral
     });
   }
 
@@ -692,10 +777,10 @@ async function handleSlashCommand(interaction) {
     if (interaction.user.id !== interaction.guild.ownerId) {
       return interaction.reply({
         content: '❌ Apenas o **Dono do Servidor** pode executar o reset total.',
-        ephemeral: true
+        flags: MessageFlags.Ephemeral
       });
     }
-    const recriar = interaction.options.getBoolean('recriar_estrutura');
+    const recriar = true;
     const row = new ActionRowBuilder().addComponents(
       new ButtonBuilder()
         .setCustomId(recriar ? 'btn_reset_confirm_rebuild' : 'btn_reset_confirm_yes')
@@ -720,26 +805,36 @@ Modo selecionado: **${recriar ? 'Apagar tudo e recriar a estrutura do BH CITY RP
         )
       ],
       components: [row],
-      ephemeral: true
+      flags: MessageFlags.Ephemeral
     });
   }
 
   if (commandName === 'configurar' || commandName === 'painel') {
     if (!isGlobalAdmin(member)) {
-      return interaction.reply({ content: '❌ Você não possui autorização para executar este comando.', ephemeral: true });
+      return interaction.reply({ content: 'Sem permissao para executar este comando.', flags: MessageFlags.Ephemeral });
     }
-    await interaction.deferReply({ ephemeral: true });
-    const res = await runFullSetup(guild);
-    await logEvent(guild, 'CONFIGURACAO', user.id, null, `Estrutura verificada/atualizada (${res.rolesCount} cargos, ${res.channelsCount} canais).`);
-    return interaction.editReply({
-      embeds: [successEmbed('Configuração concluída!', `Estrutura verificada sem duplicar canais ou cargos.
-• Cargos gerenciados: **${res.rolesCount}**
-• Canais verificados: **${res.channelsCount}**`)]
-    });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    try {
+      const res = await runFullSetup(guild, progress => interaction.editReply({ content: progress }).catch(error => {
+        console.error('[Configurar] Falha ao atualizar progresso:', error.message);
+      }));
+      await logEvent(guild, 'CONFIGURACAO', user.id, null, 'Estrutura verificada/atualizada (' + res.rolesCount + ' cargos, ' + res.channelsCount + ' canais).');
+      return interaction.editReply({
+        content: null,
+        embeds: [successEmbed('Configuracao concluida!',
+          'Cargos gerenciados: **' + res.rolesCount + '**\n' +
+          'Canais verificados: **' + res.channelsCount + '**\n' +
+          'Acessos restaurados: **' + res.restored + '**\n' +
+          'Falhas ao restaurar acesso: **' + res.failed + '**')]
+      });
+    } catch (error) {
+      console.error('[Configurar] Setup failed:', error);
+      return interaction.editReply({ content: 'Configuracao nao terminou: ' + error.message + '. Confira os logs do Railway.' });
+    }
   }
 
   if (commandName === 'relatorio') {
-    if (!isGlobalAdmin(member)) return interaction.reply({ content: '❌ Sem permissão.', ephemeral: true });
+    if (!isGlobalAdmin(member)) return interaction.reply({ content: '❌ Sem permissão.', flags: MessageFlags.Ephemeral });
     const cads = await db.get(`SELECT COUNT(*) as total FROM registrations`);
     const tks = await db.get(`SELECT COUNT(*) as total FROM tickets`);
     const reqs = await db.get(`SELECT COUNT(*) as total FROM corp_requests`);
@@ -749,7 +844,7 @@ Modo selecionado: **${recriar ? 'Apagar tudo e recriar a estrutura do BH CITY RP
 • Tickets registrados: **${tks.total}**
 • Solicitações de corporação: **${reqs.total}**
 • Denúncias na corregedoria: **${reps.total}**`)],
-      ephemeral: true
+      flags: MessageFlags.Ephemeral
     });
   }
 
@@ -758,45 +853,49 @@ Modo selecionado: **${recriar ? 'Apagar tudo e recriar a estrutura do BH CITY RP
     const corpId = interaction.options.getString('corporacao');
     const reason = interaction.options.getString('justificativa');
     const auth = await canManageCorporationMember(member, corpId, target.id);
-    if (!auth.allowed) return interaction.reply({ content: `❌ ${auth.reason}`, ephemeral: true });
+    if (!auth.allowed) return interaction.reply({ content: auth.reason, flags: MessageFlags.Ephemeral });
 
     const corp = CORPORATIONS[corpId];
     const targetMember = await guild.members.fetch(target.id).catch(() => null);
+    if (!targetMember) return interaction.reply({ content: 'O usuario precisa estar no servidor para alterar os cargos.', flags: MessageFlags.Ephemeral });
 
     if (commandName === 'remover-corporacao') {
-      await db.run(`DELETE FROM corp_members WHERE user_id = ? AND corporation = ?`, [target.id, corpId]);
+      await syncCorporationRoles(guild, targetMember, corpId);
+      const prev = await db.get('SELECT * FROM corp_members WHERE user_id = ? AND corporation = ?', [target.id, corpId]);
+      await db.run('DELETE FROM corp_members WHERE user_id = ? AND corporation = ?', [target.id, corpId]);
       await db.run(
-        `INSERT INTO corp_history (user_id, corporation, action, reason, executed_by) VALUES (?, ?, 'REMOCAO', ?, ?)`,
-        [target.id, corpId, reason, user.id]
+        "INSERT INTO corp_history (user_id, corporation, action, previous_rank, reason, executed_by) VALUES (?, ?, 'REMOCAO', ?, ?, ?)",
+        [target.id, corpId, prev?.rank_name || null, reason, user.id]
       );
-      if (targetMember) {
-        const mainRole = guild.roles.cache.find(r => r.name === corp.mainRole);
-        if (mainRole) await targetMember.roles.remove(mainRole).catch(() => {});
-      }
-      await logEvent(guild, 'CORPORACAO_REMOCAO', user.id, target.id, `Removido de ${corpId}. Motivo: ${reason}`);
-      return interaction.reply({ embeds: [successEmbed('Membro removido', `${target} removido da **${corpId}**.`)], ephemeral: true });
+      await logEvent(guild, 'CORPORACAO_REMOCAO', user.id, target.id, 'Removido de ' + corpId + '. Motivo: ' + reason);
+      return interaction.reply({ embeds: [successEmbed('Membro removido', target.toString() + ' removido da ' + corpId + '.')], flags: MessageFlags.Ephemeral });
     }
 
     const newRankText = interaction.options.getString('patente');
-    const matchedRank = corp.ranks.find(r => r.name.toLowerCase().includes(newRankText.toLowerCase())) || { name: newRankText, level: 20 };
-
+    const matchedRank = resolveCorporationRank(corp, newRankText);
+    if (!matchedRank) return interaction.reply({ content: 'Patente invalida. Informe o nome exato de uma patente da hierarquia.', flags: MessageFlags.Ephemeral });
+    const prev = await db.get('SELECT * FROM corp_members WHERE user_id = ? AND corporation = ?', [target.id, corpId]);
+    if (!prev) return interaction.reply({ content: 'Esse usuario ainda nao possui vinculo com a corporacao. Use /corporacao adicionar.', flags: MessageFlags.Ephemeral });
+    if (commandName === 'promover' && matchedRank.level <= prev.rank_level) {
+      return interaction.reply({ content: 'A patente escolhida precisa ser superior a patente atual.', flags: MessageFlags.Ephemeral });
+    }
+    if (commandName === 'rebaixar' && matchedRank.level >= prev.rank_level) {
+      return interaction.reply({ content: 'A patente escolhida precisa ser inferior a patente atual.', flags: MessageFlags.Ephemeral });
+    }
     const authRank = await canManageCorporationMember(member, corpId, target.id, matchedRank.level);
-    if (!authRank.allowed) return interaction.reply({ content: `❌ ${authRank.reason}`, ephemeral: true });
+    if (!authRank.allowed) return interaction.reply({ content: authRank.reason, flags: MessageFlags.Ephemeral });
 
-    const prev = await db.get(`SELECT * FROM corp_members WHERE user_id = ? AND corporation = ?`, [target.id, corpId]);
+    await syncCorporationRoles(guild, targetMember, corpId, matchedRank);
     await db.run(
-      `INSERT INTO corp_members (user_id, corporation, rank_name, rank_level)
-       VALUES (?, ?, ?, ?)
-       ON CONFLICT(user_id, corporation) DO UPDATE SET rank_name = excluded.rank_name, rank_level = excluded.rank_level, updated_at = CURRENT_TIMESTAMP`,
-      [target.id, corpId, matchedRank.name, matchedRank.level]
+      'UPDATE corp_members SET rank_name = ?, rank_level = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ? AND corporation = ?',
+      [matchedRank.name, matchedRank.level, target.id, corpId]
     );
     await db.run(
-      `INSERT INTO corp_history (user_id, corporation, action, previous_rank, new_rank, reason, executed_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      [target.id, corpId, commandName.toUpperCase(), prev?.rank_name || null, matchedRank.name, reason, user.id]
+      'INSERT INTO corp_history (user_id, corporation, action, previous_rank, new_rank, reason, executed_by) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [target.id, corpId, commandName.toUpperCase(), prev.rank_name, matchedRank.name, reason, user.id]
     );
-    await logEvent(guild, commandName.toUpperCase(), user.id, target.id, `${corpId}: ${prev?.rank_name || 'N/A'} → **${matchedRank.name}** | ${reason}`);
-    return interaction.reply({ embeds: [successEmbed('Hierarquia atualizada', `${target} agora é **${matchedRank.name}** na **${corpId}**.`)], ephemeral: true });
+    await logEvent(guild, commandName.toUpperCase(), user.id, target.id, corpId + ': ' + prev.rank_name + ' -> ' + matchedRank.name + ' | ' + reason);
+    return interaction.reply({ embeds: [successEmbed('Hierarquia atualizada', target.toString() + ' agora e ' + matchedRank.name + ' na ' + corpId + '.')], flags: MessageFlags.Ephemeral });
   }
 
   if (commandName === 'consultar-hierarquia') {
@@ -805,79 +904,107 @@ Modo selecionado: **${recriar ? 'Apagar tudo e recriar a estrutura do BH CITY RP
     const list = corp.ranks.map(r => `• **${r.name}** (Nível ${r.level})`).join('\n');
     return interaction.reply({
       embeds: [baseEmbed(`${corp.emoji} Hierarquia — ${corp.name}`, list)],
-      ephemeral: true
+      flags: MessageFlags.Ephemeral
     });
   }
 
   if (commandName === 'historico-disciplinar') {
+    if (!isGlobalAdmin(member)) return interaction.reply({ content: 'Somente a administracao global pode consultar historico disciplinar.', flags: MessageFlags.Ephemeral });
     const target = interaction.options.getUser('usuario');
-    const rows = await db.all(`SELECT * FROM corp_history WHERE user_id = ? ORDER BY created_at DESC LIMIT 10`, [target.id]);
+    const rows = await db.all('SELECT * FROM corp_history WHERE user_id = ? ORDER BY created_at DESC LIMIT 10', [target.id]);
     const desc = rows.length
-      ? rows.map(r => `• **[${r.corporation}] ${r.action}** — ${r.new_rank || ''} (${r.reason || 'Sem motivo'})`).join('\n')
-      : 'Nenhum registro encontrado para este usuário.';
-    return interaction.reply({ embeds: [baseEmbed(`📜 Histórico — ${target.tag}`, desc)], ephemeral: true });
+      ? rows.map(r => '- [' + r.corporation + '] ' + r.action + ' - ' + (r.new_rank || '') + ' (' + (r.reason || 'Sem motivo') + ')').join('\n')
+      : 'Nenhum registro encontrado para este usuario.';
+    return interaction.reply({ embeds: [baseEmbed('Historico disciplinar - ' + target.tag, desc)], flags: MessageFlags.Ephemeral });
   }
 
   if (commandName === 'cadastro') {
     const sub = interaction.options.getSubcommand();
     const target = interaction.options.getUser('usuario');
     if (sub === 'consultar') {
+      if (target.id !== user.id && !isGlobalAdmin(member)) return interaction.reply({ content: 'Voce so pode consultar o proprio cadastro.', flags: MessageFlags.Ephemeral });
       const reg = await db.get(`SELECT * FROM registrations WHERE user_id = ?`, [target.id]);
-      if (!reg) return interaction.reply({ content: 'Cadastro não encontrado.', ephemeral: true });
+      if (!reg) return interaction.reply({ content: 'Cadastro não encontrado.', flags: MessageFlags.Ephemeral });
       return interaction.reply({
         embeds: [infoEmbed(`Cadastro — ${target.tag}`, `**Personagem:** ${reg.character_name} (${reg.character_age})
 **Roblox:** ${reg.roblox_username}
 **Experiência:** ${reg.rp_experience}
 **Bio:** ${reg.character_bio}`)],
-        ephemeral: true
+        flags: MessageFlags.Ephemeral
       });
     }
-    if (!isGlobalAdmin(member)) return interaction.reply({ content: '❌ Sem permissão.', ephemeral: true });
+    if (!isGlobalAdmin(member)) return interaction.reply({ content: '❌ Sem permissão.', flags: MessageFlags.Ephemeral });
     const newName = interaction.options.getString('nome_personagem');
     const newRoblox = interaction.options.getString('roblox');
     if (newName) await db.run(`UPDATE registrations SET character_name = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?`, [newName, target.id]);
     if (newRoblox) await db.run(`UPDATE registrations SET roblox_username = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?`, [newRoblox, target.id]);
-    return interaction.reply({ embeds: [successEmbed('Cadastro atualizado', `Dados de ${target} atualizados.`)], ephemeral: true });
+    return interaction.reply({ embeds: [successEmbed('Cadastro atualizado', `Dados de ${target} atualizados.`)], flags: MessageFlags.Ephemeral });
   }
 
   if (commandName === 'ticket') {
     const sub = interaction.options.getSubcommand();
     if (sub === 'adicionar') {
       const target = interaction.options.getUser('usuario');
+      const ticket = await db.get("SELECT * FROM tickets WHERE channel_id = ? AND status = 'OPEN'", [interaction.channel.id]);
+      if (!ticket) return interaction.reply({ content: 'Este comando so funciona dentro de um ticket aberto.', flags: MessageFlags.Ephemeral });
+      if (ticket.user_id !== user.id && !isGlobalAdmin(member)) {
+        return interaction.reply({ content: 'Somente o dono do ticket ou a administracao pode adicionar participantes.', flags: MessageFlags.Ephemeral });
+      }
       await interaction.channel.permissionOverwrites.edit(target.id, { ViewChannel: true, SendMessages: true, ReadMessageHistory: true });
-      return interaction.reply({ content: `✅ ${target} adicionado ao ticket.` });
+      return interaction.reply({ content: target.toString() + ' adicionado ao ticket.', flags: MessageFlags.Ephemeral });
     }
     if (sub === 'fechar') {
-      return interaction.reply({ content: 'Use o botão **🔒 FECHAR TICKET** no canal do atendimento.', ephemeral: true });
+      return interaction.reply({ content: 'Use o botao FECHAR TICKET no canal de atendimento.', flags: MessageFlags.Ephemeral });
     }
   }
 
   if (commandName === 'solicitacao') {
     const sub = interaction.options.getSubcommand();
-    const protocol = interaction.options.getString('protocolo').toUpperCase();
-    const req = await db.get(`SELECT * FROM corp_requests WHERE protocol = ?`, [protocol]);
-    if (!req) return interaction.reply({ content: '❌ Solicitação não encontrada.', ephemeral: true });
+    const protocol = interaction.options.getString('protocolo').trim().toUpperCase();
+    const req = await db.get('SELECT * FROM corp_requests WHERE protocol = ?', [protocol]);
+    if (!req) return interaction.reply({ content: 'Solicitacao nao encontrada.', flags: MessageFlags.Ephemeral });
 
     if (sub === 'consultar') {
+      const auth = await canManageCorporationMember(member, req.corporation);
+      if (user.id !== req.user_id && !isGlobalAdmin(member) && !auth.allowed) {
+        return interaction.reply({ content: 'Voce nao pode consultar esta solicitacao.', flags: MessageFlags.Ephemeral });
+      }
       return interaction.reply({
-        embeds: [infoEmbed(`Solicitação ${req.protocol}`, `**Usuário:** <@${req.user_id}>
-**Corporação:** ${req.corporation}
-**Patente:** ${req.desired_rank}
-**Status:** ${req.status}`)],
-        ephemeral: true
+        embeds: [infoEmbed('Solicitacao ' + req.protocol,
+          '**Usuario:** <@' + req.user_id + '>\n**Corporacao:** ' + req.corporation + '\n**Patente:** ' + req.desired_rank + '\n**Status:** ' + req.status)],
+        flags: MessageFlags.Ephemeral
       });
     }
+
     const auth = await canManageCorporationMember(member, req.corporation);
-    if (!auth.allowed) return interaction.reply({ content: `❌ ${auth.reason}`, ephemeral: true });
+    if (!auth.allowed) return interaction.reply({ content: auth.reason, flags: MessageFlags.Ephemeral });
+    if (req.status !== 'PENDING') return interaction.reply({ content: 'Esta solicitacao ja foi processada: ' + req.status + '.', flags: MessageFlags.Ephemeral });
 
     if (sub === 'aprovar') {
-      await db.run(`UPDATE corp_requests SET status = 'APPROVED', reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP WHERE protocol = ?`, [user.id, protocol]);
-      return interaction.reply({ embeds: [successEmbed('Aprovada', `Solicitação **${protocol}** aprovada.`)], ephemeral: true });
+      const corp = CORPORATIONS[req.corporation];
+      const rank = resolveCorporationRank(corp, req.desired_rank);
+      if (!rank) return interaction.reply({ content: 'A patente solicitada nao existe na hierarquia. Corrija o pedido ou aprove pelo painel.', flags: MessageFlags.Ephemeral });
+      const targetMember = await guild.members.fetch(req.user_id).catch(() => null);
+      if (!targetMember) return interaction.reply({ content: 'O solicitante nao esta mais no servidor; a solicitacao continua pendente.', flags: MessageFlags.Ephemeral });
+      await syncCorporationRoles(guild, targetMember, req.corporation, rank);
+      await db.run("UPDATE corp_requests SET status = 'APPROVED', reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP WHERE protocol = ? AND status = 'PENDING'", [user.id, protocol]);
+      await db.run(
+        'INSERT INTO corp_members (user_id, corporation, rank_name, rank_level) VALUES (?, ?, ?, ?) ON CONFLICT(user_id, corporation) DO UPDATE SET rank_name = excluded.rank_name, rank_level = excluded.rank_level, updated_at = CURRENT_TIMESTAMP',
+        [req.user_id, req.corporation, rank.name, rank.level]
+      );
+      await db.run(
+        'INSERT INTO corp_history (user_id, corporation, action, previous_rank, new_rank, reason, executed_by) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        [req.user_id, req.corporation, 'INGRESSO_APROVADO', null, rank.name, 'Protocolo ' + protocol, user.id]
+      );
+      await logEvent(guild, 'SOLICITACAO_APROVADA', user.id, req.user_id, 'Protocolo ' + protocol + ' (' + req.corporation + ') aprovado.');
+      return interaction.reply({ embeds: [successEmbed('Aprovada', 'Solicitacao ' + protocol + ' aprovada e cargos aplicados.')], flags: MessageFlags.Ephemeral });
     }
+
     if (sub === 'recusar') {
-      const motivo = interaction.options.getString('motivo');
-      await db.run(`UPDATE corp_requests SET status = 'REJECTED', reviewed_by = ?, review_note = ?, reviewed_at = CURRENT_TIMESTAMP WHERE protocol = ?`, [user.id, motivo, protocol]);
-      return interaction.reply({ embeds: [successEmbed('Recusada', `Solicitação **${protocol}** recusada.`)], ephemeral: true });
+      const reason = interaction.options.getString('motivo');
+      await db.run("UPDATE corp_requests SET status = 'REJECTED', reviewed_by = ?, review_note = ?, reviewed_at = CURRENT_TIMESTAMP WHERE protocol = ? AND status = 'PENDING'", [user.id, reason, protocol]);
+      await logEvent(guild, 'SOLICITACAO_RECUSADA', user.id, req.user_id, 'Protocolo ' + protocol + ' recusado. Motivo: ' + reason);
+      return interaction.reply({ embeds: [successEmbed('Recusada', 'Solicitacao ' + protocol + ' recusada.')], flags: MessageFlags.Ephemeral });
     }
   }
 
@@ -887,23 +1014,80 @@ Modo selecionado: **${recriar ? 'Apagar tudo e recriar a estrutura do BH CITY RP
     const corpId = interaction.options.getString('corporacao');
     const motivo = interaction.options.getString('motivo');
     const auth = await canManageCorporationMember(member, corpId, target.id);
-    if (!auth.allowed) return interaction.reply({ content: `❌ ${auth.reason}`, ephemeral: true });
+    if (!auth.allowed) return interaction.reply({ content: auth.reason, flags: MessageFlags.Ephemeral });
+    const corp = CORPORATIONS[corpId];
+    const targetMember = await guild.members.fetch(target.id).catch(() => null);
+    if (!targetMember) return interaction.reply({ content: 'O usuario precisa estar no servidor para alterar os cargos.', flags: MessageFlags.Ephemeral });
 
     if (sub === 'adicionar') {
-      const patente = interaction.options.getString('patente');
+      const rank = resolveCorporationRank(corp, interaction.options.getString('patente'));
+      if (!rank) return interaction.reply({ content: 'Patente invalida. Informe o nome exato de uma patente da hierarquia.', flags: MessageFlags.Ephemeral });
+      const rankAuth = await canManageCorporationMember(member, corpId, target.id, rank.level);
+      if (!rankAuth.allowed) return interaction.reply({ content: rankAuth.reason, flags: MessageFlags.Ephemeral });
+      await syncCorporationRoles(guild, targetMember, corpId, rank);
+      const previous = await db.get('SELECT * FROM corp_members WHERE user_id = ? AND corporation = ?', [target.id, corpId]);
       await db.run(
-        `INSERT INTO corp_members (user_id, corporation, rank_name, rank_level) VALUES (?, ?, ?, 20)
-         ON CONFLICT(user_id, corporation) DO UPDATE SET rank_name = excluded.rank_name, updated_at = CURRENT_TIMESTAMP`,
-        [target.id, corpId, patente]
+        'INSERT INTO corp_members (user_id, corporation, rank_name, rank_level) VALUES (?, ?, ?, ?) ON CONFLICT(user_id, corporation) DO UPDATE SET rank_name = excluded.rank_name, rank_level = excluded.rank_level, updated_at = CURRENT_TIMESTAMP',
+        [target.id, corpId, rank.name, rank.level]
       );
-      await logEvent(guild, 'CORPORACAO_ADD', user.id, target.id, `${corpId} — ${patente} | ${motivo}`);
-      return interaction.reply({ embeds: [successEmbed('Adicionado', `${target} adicionado à **${corpId}** como **${patente}**.`)], ephemeral: true });
+      await db.run(
+        'INSERT INTO corp_history (user_id, corporation, action, previous_rank, new_rank, reason, executed_by) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        [target.id, corpId, previous ? 'PATENTE_ATUALIZADA' : 'INGRESSO_ADICIONADO', previous?.rank_name || null, rank.name, motivo, user.id]
+      );
+      await logEvent(guild, 'CORPORACAO_ADD', user.id, target.id, corpId + ' - ' + rank.name + ' | ' + motivo);
+      return interaction.reply({ embeds: [successEmbed('Adicionado', target.toString() + ' adicionado a ' + corpId + ' como ' + rank.name + '.')], flags: MessageFlags.Ephemeral });
     }
+
     if (sub === 'remover') {
-      await db.run(`DELETE FROM corp_members WHERE user_id = ? AND corporation = ?`, [target.id, corpId]);
-      await logEvent(guild, 'CORPORACAO_REMOVE', user.id, target.id, `${corpId} | ${motivo}`);
-      return interaction.reply({ embeds: [successEmbed('Removido', `${target} removido da **${corpId}**.`)], ephemeral: true });
+      await syncCorporationRoles(guild, targetMember, corpId);
+      const previous = await db.get('SELECT * FROM corp_members WHERE user_id = ? AND corporation = ?', [target.id, corpId]);
+      await db.run('DELETE FROM corp_members WHERE user_id = ? AND corporation = ?', [target.id, corpId]);
+      await db.run(
+        'INSERT INTO corp_history (user_id, corporation, action, previous_rank, reason, executed_by) VALUES (?, ?, ?, ?, ?, ?)',
+        [target.id, corpId, 'REMOCAO', previous?.rank_name || null, motivo, user.id]
+      );
+      await logEvent(guild, 'CORPORACAO_REMOVE', user.id, target.id, corpId + ' | ' + motivo);
+      return interaction.reply({ embeds: [successEmbed('Removido', target.toString() + ' removido de ' + corpId + '.')], flags: MessageFlags.Ephemeral });
     }
+  }
+
+  if (commandName === 'transferir') {
+    if (!isGlobalAdmin(member)) return interaction.reply({ content: 'Somente a administracao global pode transferir entre corporacoes.', flags: MessageFlags.Ephemeral });
+    const target = interaction.options.getUser('usuario');
+    const sourceId = interaction.options.getString('origem');
+    const destinationId = interaction.options.getString('destino');
+    const reason = interaction.options.getString('justificativa');
+    if (sourceId === destinationId) return interaction.reply({ content: 'Escolha corporacoes diferentes para a transferencia.', flags: MessageFlags.Ephemeral });
+    const destination = CORPORATIONS[destinationId];
+    const rank = resolveCorporationRank(destination, interaction.options.getString('patente'));
+    if (!rank) return interaction.reply({ content: 'Patente invalida para a corporacao de destino.', flags: MessageFlags.Ephemeral });
+    const sourceRecord = await db.get('SELECT * FROM corp_members WHERE user_id = ? AND corporation = ?', [target.id, sourceId]);
+    if (!sourceRecord) return interaction.reply({ content: 'O usuario nao tem vinculo com a corporacao de origem.', flags: MessageFlags.Ephemeral });
+    const targetMember = await guild.members.fetch(target.id).catch(() => null);
+    if (!targetMember) return interaction.reply({ content: 'O usuario precisa estar no servidor para receber os cargos.', flags: MessageFlags.Ephemeral });
+    const source = CORPORATIONS[sourceId];
+    const managedNames = [source.mainRole, ...source.ranks.map(item => item.name), ...source.units, destination.mainRole, ...destination.ranks.map(item => item.name), ...destination.units];
+    const managedRoles = guild.roles.cache.filter(role => managedNames.includes(role.name));
+    const destinationMainRole = managedRoles.find(role => role.name === destination.mainRole);
+    const destinationRankRole = managedRoles.find(role => role.name === rank.name);
+    if (!destinationMainRole || !destinationRankRole) return interaction.reply({ content: 'Os cargos de destino nao estao configurados. Execute /configurar.', flags: MessageFlags.Ephemeral });
+    const preservedRoleIds = targetMember.roles.cache.filter(role => role.id !== guild.id && !managedRoles.has(role.id)).map(role => role.id);
+    await targetMember.roles.set([...new Set([...preservedRoleIds, destinationMainRole.id, destinationRankRole.id])], 'Transferencia de corporacao autorizada');
+    await db.run('DELETE FROM corp_members WHERE user_id = ? AND corporation = ?', [target.id, sourceId]);
+    await db.run(
+      'INSERT INTO corp_members (user_id, corporation, rank_name, rank_level) VALUES (?, ?, ?, ?) ON CONFLICT(user_id, corporation) DO UPDATE SET rank_name = excluded.rank_name, rank_level = excluded.rank_level, updated_at = CURRENT_TIMESTAMP',
+      [target.id, destinationId, rank.name, rank.level]
+    );
+    await db.run(
+      'INSERT INTO corp_history (user_id, corporation, action, previous_rank, new_rank, reason, executed_by) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [target.id, sourceId, 'TRANSFERENCIA_SAIDA', sourceRecord.rank_name, null, reason, user.id]
+    );
+    await db.run(
+      'INSERT INTO corp_history (user_id, corporation, action, previous_rank, new_rank, reason, executed_by) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [target.id, destinationId, 'TRANSFERENCIA_ENTRADA', null, rank.name, reason, user.id]
+    );
+    await logEvent(guild, 'TRANSFERENCIA', user.id, target.id, sourceId + ' -> ' + destinationId + ' como ' + rank.name + '. ' + reason);
+    return interaction.reply({ embeds: [successEmbed('Transferencia concluida', target.toString() + ' transferido para ' + destinationId + ' como ' + rank.name + '.')], flags: MessageFlags.Ephemeral });
   }
 }
 

@@ -11,13 +11,8 @@ const corpChoices = [
 const commands = [
   new SlashCommandBuilder()
     .setName('resetar-servidor')
-    .setDescription('ATENÇÃO: Apaga TODOS os canais, categorias e cargos do servidor (Apenas Dono).')
-    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
-    .addBooleanOption(o =>
-      o.setName('recriar_estrutura')
-        .setDescription('Recriar automaticamente a estrutura do BH CITY RP após limpar?')
-        .setRequired(true)
-    ),
+    .setDescription('Apaga e reconstrói a estrutura do servidor (apenas dono).')
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
 
   new SlashCommandBuilder()
     .setName('configurar')

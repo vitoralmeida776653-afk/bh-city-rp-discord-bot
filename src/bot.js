@@ -1,4 +1,4 @@
-const { Client, GatewayIntentBits, Partials, Events } = require('discord.js');
+const { Client, GatewayIntentBits, Partials, Events, MessageFlags } = require('discord.js');
 const config = require('./config');
 const { getDb } = require('./database/db');
 const { handleButton, handleModal, handleSlashCommand } = require('./handlers/interactions');
@@ -24,7 +24,11 @@ client.on(Events.GuildMemberAdd, async (member) => {
   try {
     const unverifiedRole = member.guild.roles.cache.find(r => r.name === '🔒 Não Verificado');
     if (unverifiedRole) {
-      await member.roles.add(unverifiedRole).catch(() => {});
+      await member.roles.add(unverifiedRole).catch(error => {
+        console.error(`[GuildMemberAdd] Falha ao aplicar cargo inicial em ${member.id}:`, error.message);
+      });
+    } else {
+      console.error('[GuildMemberAdd] Cargo Não Verificado não encontrado; execute /configurar.');
     }
 
     const welcomeChannel = member.guild.channels.cache.find(c => c.name === '👋・boas-vindas');
@@ -33,7 +37,11 @@ client.on(Events.GuildMemberAdd, async (member) => {
         '👋 Bem-vindo ao BH CITY RP!',
         `Olá ${member}! Para liberar o acesso aos canais da comunidade, vá até o canal **📝・iniciar-cadastro** e clique em **INICIAR MEU CADASTRO**.`
       );
-      await welcomeChannel.send({ content: `${member}`, embeds: [embed] }).catch(() => {});
+      await welcomeChannel.send({ content: `${member}`, embeds: [embed] }).catch(error => {
+        console.error(`[GuildMemberAdd] Falha ao enviar boas-vindas para ${member.id}:`, error.message);
+      });
+    } else {
+      console.error('[GuildMemberAdd] Canal boas-vindas não encontrado; execute /configurar.');
     }
   } catch (err) {
     console.error('[GuildMemberAdd] Erro:', err);
@@ -52,7 +60,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
     }
   } catch (err) {
     console.error('[InteractionCreate] Erro:', err);
-    const msg = { content: '❌ Ocorreu um erro ao processar esta interação.', ephemeral: true };
+    const msg = { content: '❌ Ocorreu um erro ao processar esta interação.', flags: MessageFlags.Ephemeral };
     if (interaction.replied || interaction.deferred) {
       await interaction.followUp(msg).catch(() => {});
     } else {

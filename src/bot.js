@@ -2,6 +2,7 @@ const { Client, GatewayIntentBits, Partials, Events, MessageFlags } = require('d
 const config = require('./config');
 const { getDb } = require('./database/db');
 const { handleButton, handleModal, handleSlashCommand } = require('./handlers/interactions');
+const { runFullSetup } = require('./services/setupService');
 const { baseEmbed } = require('./utils/embeds');
 
 const client = new Client({
@@ -15,8 +16,35 @@ const client = new Client({
 });
 
 client.once(Events.ClientReady, async (c) => {
-  await getDb();
-  console.log(`[BH CITY RP] Bot online como ${c.user.tag} | Banco de dados SQLite pronto.`);
+  try {
+    await getDb();
+    console.log(`[BH CITY RP] Bot online como ${c.user.tag} | Banco de dados SQLite pronto.`);
+
+    if (!config.guildId) {
+      console.error('[AutoSetup] GUILD_ID nao configurado; setup automatico ignorado.');
+      return;
+    }
+
+    const guild = await client.guilds.fetch(config.guildId);
+    await guild.channels.fetch();
+    const expectedEntryChannel = guild.channels.cache.find(channel => channel.name === '👋・boas-vindas');
+    if (expectedEntryChannel) return;
+
+    console.log('[AutoSetup] Canal inicial ausente; iniciando recuperacao da estrutura do servidor.');
+    const result = await runFullSetup(guild, progress => {
+      console.log(`[AutoSetup] ${progress}`);
+    });
+    console.log(`[AutoSetup] Recuperacao concluida: ${result.rolesCount} cargos, ${result.channelsCount} canais, ${result.restored} acessos restaurados, ${result.failed} falhas.`);
+
+    const temporaryChannels = guild.channels.cache.filter(channel => channel.name === '🔄・resetando-servidor');
+    for (const channel of temporaryChannels.values()) {
+      await channel.delete('Setup automatico recuperado com sucesso').catch(error => {
+        console.error('[AutoSetup] Falha ao remover canal temporario:', error.message);
+      });
+    }
+  } catch (error) {
+    console.error('[ClientReady] Inicializacao/setup do servidor falhou:', error);
+  }
 });
 
 // Entrada obrigatória: cargo Não Verificado + Boas-vindas

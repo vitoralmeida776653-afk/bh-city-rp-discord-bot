@@ -40,6 +40,8 @@ async function syncCorporationRoles(guild, targetMember, corpId, rank = null) {
   await targetMember.roles.set([...new Set([...preservedRoleIds, ...assignedRoleIds])], 'Sincronizar vinculo e patente da corporacao');
 }
 
+let resetInProgress = false;
+
 async function handleButton(interaction) {
   const { customId, guild, user, member } = interaction;
   const db = await getDb();
@@ -49,106 +51,97 @@ async function handleButton(interaction) {
     if (interaction.user.id !== interaction.guild.ownerId) {
       return interaction.reply({ content: '❌ Apenas o **Dono do Servidor** pode confirmar o reset total.', flags: MessageFlags.Ephemeral });
     }
-    const rebuild = true;
-    await interaction.reply({ content: 'Reset completo iniciado. O bot vai excluir e reconstruir a estrutura; acompanhe o progresso aqui.', flags: MessageFlags.Ephemeral });
-
+    if (resetInProgress) {
+      return interaction.reply({ content: 'Ja existe um reset em andamento neste servidor. Acompanhe o canal 🔄・resetando-servidor.', flags: MessageFlags.Ephemeral });
+    }
+    resetInProgress = true;
     const g = interaction.guild;
     let channelsDeleted = 0;
     let channelFailures = 0;
     let rolesDeleted = 0;
     let roleFailures = 0;
-    await g.channels.fetch();
-    await g.roles.fetch();
+    let tempChannel = null;
+    let statusMessage = null;
+    try {
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      await g.members.fetchMe();
+      await g.channels.fetch();
+      await g.roles.fetch();
 
-    // Criar canal temporário para manter o processo visível
-    const tempChannel = await g.channels.create({
-      name: '🔄・resetando-servidor',
-      type: ChannelType.GuildText
-    }).catch(() => null);
-
-    if (tempChannel) {
-      await tempChannel.send('🧹 **Excluindo todos os canais e categorias...**').catch(() => {});
-    }
-    const reportResetProgress = async (message) => {
-      await interaction.editReply({ content: message }).catch(error => {
-        console.error('[Reset] Falha ao atualizar progresso:', error.message);
+      // O canal de estado precisa existir antes de qualquer exclusao; sem ele o reset aborta.
+      tempChannel = await g.channels.create({
+        name: '🔄・resetando-servidor',
+        type: ChannelType.GuildText,
+        reason: 'Canal temporario para acompanhar o reset solicitado pelo dono'
       });
-      if (tempChannel) {
-        await tempChannel.send(message).catch(error => {
+      statusMessage = await tempChannel.send('Reset iniciado. Preparando a limpeza do servidor...');
+      const reportResetProgress = async (message) => {
+        console.log(`[Reset] ${message}`);
+        if (statusMessage) {
+          try {
+            await statusMessage.edit(message);
+            return;
+          } catch (error) {
+            console.error('[Reset] Falha ao atualizar a mensagem de progresso:', error.message);
+          }
+        }
+        try {
+          statusMessage = await tempChannel.send(message);
+        } catch (error) {
           console.error('[Reset] Falha ao publicar progresso:', error.message);
-        });
-      }
-    };
+        }
+      };
 
-    // 1. Excluir todos os canais e categorias (exceto o temporário)
-    const channelsToDelete = [...g.channels.cache.values()].filter(ch => !tempChannel || ch.id !== tempChannel.id);
-    for (const [index, ch] of channelsToDelete.entries()) {
-      await ch.delete('Reset total solicitado pelo dono').catch(error => {
-        channelFailures += 1;
-        console.error(`[Reset] Falha ao excluir canal ${ch.id} (${ch.name}):`, error.message);
-      });
-      if (!g.channels.cache.has(ch.id)) channelsDeleted += 1;
-      if ((index + 1) % 10 === 0 || index === channelsToDelete.length - 1) {
-        await reportResetProgress(`Canais removidos: ${channelsDeleted}/${channelsToDelete.length}; falhas: ${channelFailures}.`);
+      await reportResetProgress('Excluindo canais e categorias antigos...');
+      const channelsToDelete = [...g.channels.cache.values()]
+        .filter(channel => channel.id !== tempChannel.id)
+        .sort((a, b) => Number(a.type === ChannelType.GuildCategory) - Number(b.type === ChannelType.GuildCategory));
+      for (const [index, channel] of channelsToDelete.entries()) {
+        try {
+          await channel.delete('Reset total solicitado pelo dono');
+          channelsDeleted += 1;
+        } catch (error) {
+          channelFailures += 1;
+          console.error(`[Reset] Falha ao excluir canal ${channel.id} (${channel.name}):`, error.message);
+        }
+        if ((index + 1) % 10 === 0 || index === channelsToDelete.length - 1) {
+          await reportResetProgress(`Canais removidos: ${channelsDeleted}/${channelsToDelete.length}; falhas: ${channelFailures}.`);
+        }
       }
-    }
 
-    // 2. Excluir todos os cargos deletáveis (exceto @everyone, gerenciados/bots e acima do bot)
-    await reportResetProgress('Excluindo cargos removiveis...');
-    const botHighestPos = g.members.me?.roles.highest.position ?? 0;
-    const rolesToDelete = [...g.roles.cache.values()];
-    for (const [index, role] of rolesToDelete.entries()) {
-      if (role.id === g.id || role.managed || role.position >= botHighestPos) {
+      await reportResetProgress('Excluindo cargos removiveis...');
+      const botHighestPos = g.members.me.roles.highest.position;
+      const rolesToDelete = [...g.roles.cache.values()];
+      for (const [index, role] of rolesToDelete.entries()) {
+        if (role.id === g.id || role.managed || role.position >= botHighestPos) continue;
+        try {
+          await role.delete('Reset total solicitado pelo dono');
+          rolesDeleted += 1;
+        } catch (error) {
+          roleFailures += 1;
+          console.error(`[Reset] Falha ao excluir cargo ${role.id} (${role.name}):`, error.message);
+        }
         if ((index + 1) % 20 === 0 || index === rolesToDelete.length - 1) {
           await reportResetProgress(`Cargos removidos: ${rolesDeleted}; falhas: ${roleFailures}.`);
         }
-        continue;
       }
-      await role.delete('Reset total solicitado pelo dono').catch(error => {
-        roleFailures += 1;
-        console.error(`[Reset] Falha ao excluir cargo ${role.id} (${role.name}):`, error.message);
-      });
-      if (!g.roles.cache.has(role.id)) rolesDeleted += 1;
-      if ((index + 1) % 20 === 0 || index === rolesToDelete.length - 1) {
-        await reportResetProgress(`Cargos removidos: ${rolesDeleted}; falhas: ${roleFailures}.`);
-      }
-    }
 
-    // 3. Limpar registros de painéis do banco de dados
-    await db.run(`DELETE FROM panels`);
-
-    if (rebuild) {
-      if (tempChannel) {
-        await tempChannel.send('🏗️ **Reconstruindo a estrutura completa do BH CITY RP...**').catch(() => {});
-      }
-      try {
-        const result = await runFullSetup(g, async (progress) => {
-          await interaction.editReply({ content: progress }).catch(error => {
-            console.error('[Reset] Falha ao atualizar progresso:', error.message);
-          });
-          if (tempChannel) {
-            await tempChannel.send(progress).catch(error => {
-              console.error('[Reset] Falha ao publicar progresso:', error.message);
-            });
-          }
-        });
-        const summary = `Reset concluído: ${channelsDeleted} canais e ${rolesDeleted} cargos removidos; ${result.rolesCount} cargos gerenciados e ${result.channelsCount} canais recriados; ${result.restored} acessos restaurados, ${result.failed} falhas de acesso e ${channelFailures + roleFailures} falhas de exclusão.`;
-        await interaction.editReply({ content: `✅ ${summary}` });
-        if (tempChannel) await tempChannel.send(`✅ ${summary}`);
-      } catch (error) {
-        console.error('[Reset] Falha durante a reconstrução:', error);
-        const message = `❌ A reconstrução falhou: ${error.message}. O canal temporário foi mantido para diagnóstico.`;
-        await interaction.editReply({ content: message }).catch(() => {});
-        if (tempChannel) await tempChannel.send(message).catch(() => {});
-        return;
-      }
-      if (tempChannel) {
-        setTimeout(() => tempChannel.delete().catch(error => {
-          console.error('[Reset] Falha ao remover canal temporário:', error.message);
-        }), 60000);
-      }
-    } else if (tempChannel) {
-      await tempChannel.send('✅ **Servidor completamente limpo!** Todos os canais, categorias e cargos removíveis foram excluídos. Use `/configurar` quando quiser recriar a estrutura.').catch(() => {});
+      await db.run('DELETE FROM panels');
+      await reportResetProgress('Reconstruindo cargos, categorias, canais e paineis...');
+      const result = await runFullSetup(g, reportResetProgress);
+      const summary = `Reset concluido: ${channelsDeleted} canais e ${rolesDeleted} cargos removidos; ${result.rolesCount} cargos e ${result.channelsCount} canais verificados/recriados; ${result.restored} acessos restaurados; falhas: ${channelFailures + roleFailures} exclusoes e ${result.failed} acessos.`;
+      await reportResetProgress(`✅ ${summary}`);
+      await interaction.editReply({ content: summary });
+      setTimeout(() => tempChannel.delete().catch(error => {
+        console.error('[Reset] Falha ao remover canal temporario:', error.message);
+      }), 60000);
+    } catch (error) {
+      console.error('[Reset] Falha durante o reset/reconstrucao:', error);
+      const message = `Falha na reconstrucao: ${error.message}. O canal temporario foi mantido para diagnostico.`;
+      if (tempChannel) await reportResetProgress(`❌ ${message}`).catch(() => {});
+      await interaction.editReply({ content: message }).catch(() => {});
+    } finally {
+      resetInProgress = false;
     }
     return;
   }

@@ -21,6 +21,7 @@ async function ensureRole(guild, roleDef) {
     role = await guild.roles.create({
       name: roleDef.name,
       colors: { primaryColor: roleDef.color || config.colors.darkBlue },
+      permissions: roleDef.permissions || [],
       hoist: Boolean(roleDef.hoist),
       reason: 'Configuração automática BH CITY RP'
     });
@@ -164,12 +165,21 @@ async function upsertPanel(channel, panelKey, embed, components) {
 }
 
 async function performFullSetup(guild, onProgress = () => {}) {
-  await onProgress('Lendo os cargos e canais existentes...');
+  const reportProgress = async (message) => {
+    console.log(`[Setup] ${message}`);
+    try {
+      await onProgress(message);
+    } catch (error) {
+      console.error(`[Setup] Nao foi possivel informar o progresso: ${error.message}`);
+    }
+  };
+
+  await reportProgress('Lendo os cargos e canais existentes...');
   await guild.roles.fetch();
   await guild.channels.fetch();
 
-  await onProgress('Verificando e criando cargos...');
-  const roles = await ensureAllRoles(guild, onProgress);
+  await reportProgress('Verificando e criando cargos...');
+  const roles = await ensureAllRoles(guild, reportProgress);
   const everyoneId = guild.roles.everyone.id;
   const unverifiedRole = roles['🔒 Não Verificado'];
   const citizenRole = roles['👤 Cidadão'];
@@ -306,7 +316,7 @@ async function performFullSetup(guild, onProgress = () => {}) {
 
   const channelsMap = {};
   let groupsProcessed = 0;
-  await onProgress('Criando categorias, canais e permissões...');
+  await reportProgress('Criando categorias, canais e permissoes...');
   for (const group of structure) {
     const cat = await ensureCategory(guild, group.cat, group.overwrites);
     for (const chDef of group.channels) {
@@ -322,7 +332,7 @@ async function performFullSetup(guild, onProgress = () => {}) {
       }
     }
     groupsProcessed += 1;
-    await onProgress('Categories and channels processed: ' + groupsProcessed + '/' + structure.length + '.');
+    await reportProgress('Categorias e canais processados: ' + groupsProcessed + '/' + structure.length + '.');
   }
 
   // Publicar painéis
@@ -415,9 +425,11 @@ Clique no botão abaixo para preencher seus dados de personagem.`
     await upsertPanel(channelsMap['📊・painel-influencer'], 'panel_influencer_dashboard', embed, [row1, row2]);
   }
 
-  await onProgress('Restaurando acesso dos membros cadastrados...');
+  await reportProgress('Restaurando acesso dos membros cadastrados...');
   const accessRepair = await restoreRegisteredMemberAccess(guild, citizenRole, unverifiedRole);
-  return { rolesCount: Object.keys(roles).length, channelsCount: Object.keys(channelsMap).length, ...accessRepair };
+  const result = { rolesCount: Object.keys(roles).length, channelsCount: Object.keys(channelsMap).length, ...accessRepair };
+  await reportProgress(`Setup finalizado: ${result.rolesCount} cargos e ${result.channelsCount} canais; ${result.restored} acessos restaurados; ${result.failed} falhas de acesso.`);
+  return result;
 }
 
 let setupQueue = Promise.resolve();

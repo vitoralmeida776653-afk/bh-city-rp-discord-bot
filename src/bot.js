@@ -27,10 +27,7 @@ client.once(Events.ClientReady, async (c) => {
 
     const guild = await client.guilds.fetch(config.guildId);
     await guild.channels.fetch();
-    const expectedEntryChannel = guild.channels.cache.find(channel => channel.name === '👋・boas-vindas');
-    if (expectedEntryChannel) return;
-
-    console.log('[AutoSetup] Canal inicial ausente; iniciando recuperacao da estrutura do servidor.');
+    console.log('[AutoSetup] Reconciliando canais, permissoes e paineis do servidor.');
     const result = await runFullSetup(guild, progress => {
       console.log(`[AutoSetup] ${progress}`);
     });

@@ -34,7 +34,7 @@ client.once(Events.ClientReady, async (c) => {
     const result = await runFullSetup(guild, progress => {
       console.log(`[AutoSetup] ${progress}`);
     });
-    console.log(`[AutoSetup] Recuperacao concluida: ${result.rolesCount} cargos, ${result.channelsCount} canais, ${result.restored} acessos restaurados, ${result.failed} falhas.`);
+    console.log(`[AutoSetup] Recuperacao concluida: ${result.rolesCount} cargos, ${result.rolesFailed} falhas de cargo, ${result.channelsCount} canais, ${result.restored} acessos restaurados, ${result.failed} falhas de acesso.`);
 
     const temporaryChannels = guild.channels.cache.filter(channel => channel.name === '🔄・resetando-servidor');
     for (const channel of temporaryChannels.values()) {

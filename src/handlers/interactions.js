@@ -129,7 +129,7 @@ async function handleButton(interaction) {
       await db.run('DELETE FROM panels');
       await reportResetProgress('Reconstruindo cargos, categorias, canais e paineis...');
       const result = await runFullSetup(g, reportResetProgress);
-      const summary = `Reset concluido: ${channelsDeleted} canais e ${rolesDeleted} cargos removidos; ${result.rolesCount} cargos e ${result.channelsCount} canais verificados/recriados; ${result.restored} acessos restaurados; falhas: ${channelFailures + roleFailures} exclusoes e ${result.failed} acessos.`;
+      const summary = `Reset concluido: ${channelsDeleted} canais e ${rolesDeleted} cargos removidos; ${result.rolesCount} cargos e ${result.channelsCount} canais verificados/recriados; falhas de cargos: ${result.rolesFailed}; ${result.restored} acessos restaurados; falhas: ${channelFailures + roleFailures} exclusoes e ${result.failed} acessos.`;
       await reportResetProgress(`✅ ${summary}`);
       await interaction.editReply({ content: summary });
       setTimeout(() => tempChannel.delete().catch(error => {
@@ -816,6 +816,7 @@ Modo selecionado: **${recriar ? 'Apagar tudo e recriar a estrutura do BH CITY RP
         content: null,
         embeds: [successEmbed('Configuracao concluida!',
           'Cargos gerenciados: **' + res.rolesCount + '**\n' +
+          'Falhas ao criar/verificar cargos: **' + res.rolesFailed + '**\n' +
           'Canais verificados: **' + res.channelsCount + '**\n' +
           'Acessos restaurados: **' + res.restored + '**\n' +
           'Falhas ao restaurar acesso: **' + res.failed + '**')]

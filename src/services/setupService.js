@@ -32,9 +32,30 @@ async function ensureRole(guild, roleDef) {
 async function ensureAllRoles(guild, onProgress = () => {}) {
   const created = {};
   let processed = 0;
+  let failedRoles = 0;
+  let roleCreationStalled = false;
   const ensureAndReport = async (roleDef) => {
-    created[roleDef.name] = await ensureRole(guild, roleDef);
     processed += 1;
+    if (!roleCreationStalled) {
+      let timeout;
+      try {
+        created[roleDef.name] = await Promise.race([
+          ensureRole(guild, roleDef),
+          new Promise((_, reject) => {
+            timeout = setTimeout(() => reject(new Error('tempo limite excedido ao criar/verificar o cargo')), 15000);
+          })
+        ]);
+      } catch (error) {
+        failedRoles += 1;
+        roleCreationStalled = true;
+        console.error(`[Setup] Cargo ${roleDef.name} falhou ou demorou demais: ${error.message}. O setup vai continuar com os canais.`);
+        await onProgress(`A API de cargos travou em ${roleDef.name}; continuando a criacao dos canais publicos.`);
+      } finally {
+        clearTimeout(timeout);
+      }
+    } else {
+      failedRoles += 1;
+    }
     if (processed % 20 === 0) await onProgress(`Cargos verificados: ${processed}.`);
   };
   for (const r of GLOBAL_ADMIN_ROLES) {
@@ -67,7 +88,7 @@ async function ensureAllRoles(guild, onProgress = () => {}) {
       });
     }
   }
-  return created;
+  return { roles: created, failedRoles };
 }
 
 async function ensureCategory(guild, name, permissionOverwrites = []) {
@@ -108,6 +129,10 @@ async function ensureTextChannel(guild, name, parentId, permissionOverwrites = n
 async function restoreRegisteredMemberAccess(guild, citizenRole, unverifiedRole) {
   const db = await getDb();
   const registrations = await db.all('SELECT user_id FROM registrations');
+  if (!citizenRole) {
+    console.error('[AcessoCadastro] Cargo de cidadao indisponivel; acessos nao puderam ser restaurados.');
+    return { restored: 0, failed: registrations.length };
+  }
   let restored = 0;
   let failed = 0;
 
@@ -179,7 +204,8 @@ async function performFullSetup(guild, onProgress = () => {}) {
   await guild.channels.fetch();
 
   await reportProgress('Verificando e criando cargos...');
-  const roles = await ensureAllRoles(guild, reportProgress);
+  const roleSetup = await ensureAllRoles(guild, reportProgress);
+  const roles = roleSetup.roles;
   const everyoneId = guild.roles.everyone.id;
   const unverifiedRole = roles['🔒 Não Verificado'];
   const citizenRole = roles['👤 Cidadão'];
@@ -202,8 +228,13 @@ async function performFullSetup(guild, onProgress = () => {}) {
   ];
 
   const citizenOnlyOverwrites = [
-    { id: everyoneId, deny: [PermissionFlagsBits.ViewChannel] },
-    ...(unverifiedRole ? [{ id: unverifiedRole.id, deny: [PermissionFlagsBits.ViewChannel] }] : []),
+    {
+      id: everyoneId,
+      ...(citizenRole
+        ? { deny: [PermissionFlagsBits.ViewChannel] }
+        : { allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.SendMessages] })
+    },
+    ...(citizenRole && unverifiedRole ? [{ id: unverifiedRole.id, deny: [PermissionFlagsBits.ViewChannel] }] : []),
     ...(citizenRole ? [{ id: citizenRole.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory] }] : []),
     ...adminRoles.map(r => ({ id: r.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ManageChannels] }))
   ];
@@ -427,8 +458,8 @@ Clique no botão abaixo para preencher seus dados de personagem.`
 
   await reportProgress('Restaurando acesso dos membros cadastrados...');
   const accessRepair = await restoreRegisteredMemberAccess(guild, citizenRole, unverifiedRole);
-  const result = { rolesCount: Object.keys(roles).length, channelsCount: Object.keys(channelsMap).length, ...accessRepair };
-  await reportProgress(`Setup finalizado: ${result.rolesCount} cargos e ${result.channelsCount} canais; ${result.restored} acessos restaurados; ${result.failed} falhas de acesso.`);
+  const result = { rolesCount: Object.keys(roles).length, rolesFailed: roleSetup.failedRoles, channelsCount: Object.keys(channelsMap).length, ...accessRepair };
+  await reportProgress(`Setup finalizado: ${result.rolesCount} cargos, ${result.rolesFailed} falhas de cargo e ${result.channelsCount} canais; ${result.restored} acessos restaurados; ${result.failed} falhas de acesso.`);
   return result;
 }
 

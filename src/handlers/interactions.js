@@ -473,8 +473,21 @@ async function handleModal(interaction) {
 
     const citizenRole = guild.roles.cache.find(r => r.name === '👤 Cidadão');
     const unverifiedRole = guild.roles.cache.find(r => r.name === '🔒 Não Verificado');
-    if (citizenRole) await member.roles.add(citizenRole).catch(() => {});
-    if (unverifiedRole) await member.roles.remove(unverifiedRole).catch(() => {});
+    try {
+      if (!citizenRole) throw new Error('Cargo de cidadão não encontrado.');
+      await member.roles.add(citizenRole, 'Cadastro concluído');
+      if (unverifiedRole && member.roles.cache.has(unverifiedRole.id)) {
+        await member.roles.remove(unverifiedRole, 'Cadastro concluído');
+      }
+    } catch (error) {
+      console.error(`[Cadastro] Não foi possível liberar acesso para ${user.id}: ${error.message}`);
+      return interaction.editReply({
+        embeds: [errorEmbed(
+          'Cadastro salvo, acesso pendente',
+          'Seus dados foram salvos, mas o Discord não conseguiu aplicar o cargo de cidadão. Avise a equipe para conferir a hierarquia e as permissões do bot; o acesso será reparado automaticamente na próxima configuração.'
+        )]
+      });
+    }
 
     const adminCadChannel = guild.channels.cache.find(c => c.name === '📋・cadastros');
     if (adminCadChannel) {

@@ -71,6 +71,11 @@ async function ensureCategory(guild, name, permissionOverwrites = []) {
       type: ChannelType.GuildCategory,
       permissionOverwrites
     });
+  } else {
+    await cat.edit({
+      permissionOverwrites,
+      reason: 'Reconciliar permissões da estrutura BH CITY RP'
+    });
   }
   return cat;
 }
@@ -85,8 +90,42 @@ async function ensureTextChannel(guild, name, parentId, permissionOverwrites = n
     };
     if (permissionOverwrites) options.permissionOverwrites = permissionOverwrites;
     ch = await guild.channels.create(options);
+  } else {
+    const options = { parent: parentId, reason: 'Reconciliar permissões da estrutura BH CITY RP' };
+    if (permissionOverwrites) options.permissionOverwrites = permissionOverwrites;
+    await ch.edit(options);
   }
   return ch;
+}
+
+async function restoreRegisteredMemberAccess(guild, citizenRole, unverifiedRole) {
+  const db = await getDb();
+  const registrations = await db.all('SELECT user_id FROM registrations');
+  let restored = 0;
+  let failed = 0;
+
+  for (let i = 0; i < registrations.length; i += 5) {
+    const batch = registrations.slice(i, i + 5);
+    const results = await Promise.all(batch.map(async ({ user_id: userId }) => {
+      try {
+        const member = await guild.members.fetch(userId);
+        if (!member.roles.cache.has(citizenRole.id)) {
+          await member.roles.add(citizenRole, 'Restaurar acesso de membro cadastrado');
+        }
+        if (unverifiedRole && member.roles.cache.has(unverifiedRole.id)) {
+          await member.roles.remove(unverifiedRole, 'Cadastro concluído');
+        }
+        return true;
+      } catch (error) {
+        console.error(`[AcessoCadastro] Falha ao restaurar um cadastro: ${error.message}`);
+        return false;
+      }
+    }));
+    restored += results.filter(Boolean).length;
+    failed += results.filter(result => !result).length;
+  }
+
+  return { restored, failed };
 }
 
 async function upsertPanel(channel, panelKey, embed, components) {
@@ -160,6 +199,15 @@ async function runFullSetup(guild) {
     { id: everyoneId, deny: [PermissionFlagsBits.ViewChannel] },
     ...adminRoles.map(r => ({ id: r.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory] })),
     ...corregedoriaRoles.map(r => ({ id: r.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory] }))
+  ];
+
+  const corporationOnlyOverwrites = (corp) => [
+    { id: everyoneId, deny: [PermissionFlagsBits.ViewChannel] },
+    ...adminRoles.map(r => ({ id: r.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory] })),
+    ...[corp.mainRole, ...corp.ranks.map(rank => rank.name), ...corp.units]
+      .map(name => roles[name])
+      .filter(Boolean)
+      .map(role => ({ id: role.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory] }))
   ];
 
   // Categorias e canais
@@ -253,7 +301,12 @@ async function runFullSetup(guild) {
     const cat = await ensureCategory(guild, group.cat, group.overwrites);
     for (const chDef of group.channels) {
       if (typeof chDef === 'string') {
-        channelsMap[chDef] = await ensureTextChannel(guild, chDef, cat.id, group.overwrites);
+        const normalizedName = chDef.toLowerCase();
+        const corporation = Object.values(CORPORATIONS).find(corp =>
+          normalizedName.endsWith(corp.id.toLowerCase()) || (corp.id === 'EB' && normalizedName.includes('brasileiro'))
+        );
+        const overwrites = corporation ? corporationOnlyOverwrites(corporation) : group.overwrites;
+        channelsMap[chDef] = await ensureTextChannel(guild, chDef, cat.id, overwrites);
       } else {
         channelsMap[chDef.name] = await ensureTextChannel(guild, chDef.name, cat.id, chDef.ow);
       }
@@ -350,7 +403,8 @@ Clique no botão abaixo para preencher seus dados de personagem.`
     await upsertPanel(channelsMap['📊・painel-influencer'], 'panel_influencer_dashboard', embed, [row1, row2]);
   }
 
-  return { rolesCount: Object.keys(roles).length, channelsCount: Object.keys(channelsMap).length };
+  const accessRepair = await restoreRegisteredMemberAccess(guild, citizenRole, unverifiedRole);
+  return { rolesCount: Object.keys(roles).length, channelsCount: Object.keys(channelsMap).length, ...accessRepair };
 }
 
 module.exports = { runFullSetup, upsertPanel };
